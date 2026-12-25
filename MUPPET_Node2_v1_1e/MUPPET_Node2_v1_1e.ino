@@ -364,12 +364,12 @@ static void imu_poll()
 
     switch (val.sensorId) {
 
-      case SH2_ARVR_STABILIZED_GAME_ROTATION_VECTOR:
+      case SH2_ARVR_STABILIZED_GRV:
         quatToEuler(
-          val.un.rotationVector.real,
-          val.un.rotationVector.i,
-          val.un.rotationVector.j,
-          val.un.rotationVector.k,
+          val.un.arvrStabilizedGRV.real,
+          val.un.arvrStabilizedGRV.i,
+          val.un.arvrStabilizedGRV.j,
+          val.un.arvrStabilizedGRV.k,
           imu_roll_deg,
           imu_pitch_deg,
           imu_yaw_deg
@@ -511,7 +511,7 @@ if (!imu.begin_I2C()) {
   updateSensorFault(SM_IMU, false);
   Serial.println("[Node2] IMU Fail");
 } else {
-  imu.enableReport(SH2_ARVR_STABILIZED_GAME_ROTATION_VECTOR, 10000);
+  imu.enableReport(SH2_ARVR_STABILIZED_GRV, 10000);
   imu.enableReport(SH2_ACCELEROMETER,        100000);
   imu.enableReport(SH2_GYROSCOPE_CALIBRATED, 100000);
 

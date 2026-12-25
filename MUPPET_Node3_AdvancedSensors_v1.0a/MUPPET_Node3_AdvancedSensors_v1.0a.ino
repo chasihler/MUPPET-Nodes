@@ -12,7 +12,7 @@
  *  - CAN_GPS_STATUS  (speed, heading, pDOP)
  *
  * Publishes:
- *  - CAN_NODE3_HEARTBEAT     (0x470)
+ *  - CAN_NODE3_LEGACY_HEARTBEAT     (0x470)
  *  - CAN_NODE3_FUSED_HEADING (0x471) : float32 fused heading + mode byte
  *  - CAN_NODE3_FUSION_MODE   (0x472) : mode bitfield (imu1, imu2, gps)
  *  - CAN_NODE3_CAPABILITIES  (0x473) : bitfield of sensors present
@@ -73,7 +73,8 @@ static void dbgPrintf(bool enabled, const char *fmt, ...)
 // =============================================================
 // Node 3 CAN IDs
 // =============================================================
-static constexpr uint16_t CAN_NODE3_HEARTBEAT     = 0x470;
+// Preserve the sketch heartbeat until listeners are checked against shared 0x113.
+static constexpr uint16_t CAN_NODE3_LEGACY_HEARTBEAT = 0x470;
 static constexpr uint16_t CAN_NODE3_FUSED_HEADING = 0x471;
 static constexpr uint16_t CAN_NODE3_FUSION_MODE   = 0x472;
 static constexpr uint16_t CAN_NODE3_CAPABILITIES  = 0x473;
@@ -236,12 +237,12 @@ static void pollIMU2()
 
   while (imu2.getSensorEvent(&val)) {
 
-    if (val.sensorId == SH2_ARVR_STABILIZED_GAME_ROTATION_VECTOR) {
+    if (val.sensorId == SH2_ARVR_STABILIZED_GRV) {
       float r,p,y;
-      quatToEuler(val.un.rotationVector.real,
-                  val.un.rotationVector.i,
-                  val.un.rotationVector.j,
-                  val.un.rotationVector.k,
+      quatToEuler(val.un.arvrStabilizedGRV.real,
+                  val.un.arvrStabilizedGRV.i,
+                  val.un.arvrStabilizedGRV.j,
+                  val.un.arvrStabilizedGRV.k,
                   r,p,y);
 
       imu2_heading_deg = wrapDeg180(y);
@@ -367,7 +368,7 @@ static float computeFusion(uint8_t &modeOut)
 static void sendHB()
 {
   uint8_t p = 1;
-  muppet_can_send(CANbus, CAN_NODE3_HEARTBEAT, &p, 1);
+  muppet_can_send(CANbus, CAN_NODE3_LEGACY_HEARTBEAT, &p, 1);
 }
 
 static void sendFused(float hdg, uint8_t mode)
@@ -425,7 +426,7 @@ void setup()
     Serial.println("IMU2 FAIL");
   } else {
     Serial.println("IMU2 OK");
-    imu2.enableReport(SH2_ARVR_STABILIZED_GAME_ROTATION_VECTOR, 10000);
+    imu2.enableReport(SH2_ARVR_STABILIZED_GRV, 10000);
     imu2.enableReport(SH2_ACCELEROMETER,          100000); // optional cal info
     imu2.enableReport(SH2_GYROSCOPE_CALIBRATED,   100000); // optional cal info
     node3_caps |= CAP_IMU2;
