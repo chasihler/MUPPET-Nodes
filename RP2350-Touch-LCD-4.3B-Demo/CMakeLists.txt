@@ -1,13 +1,16 @@
 
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
 set(PICO_BOARD waveshare_rp2350_touch_lcd_4.3b CACHE STRING "Board type")
+set(PICO_PLATFORM rp2350 CACHE STRING "Pico SDK platform")
 
 cmake_minimum_required(VERSION 3.12)
 
-execute_process(
-  COMMAND bash -c "if [ ! -f \"${TARGET_PATH}\" ]; then cp \"${SOURCE_FILE}\" \"${TARGET_PATH}\"; fi"
-  RESULT_VARIABLE copy_result
-)
+if (DEFINED TARGET_PATH AND DEFINED SOURCE_FILE)
+        execute_process(
+            COMMAND bash -c "if [ ! -f \"${TARGET_PATH}\" ]; then cp \"${SOURCE_FILE}\" \"${TARGET_PATH}\"; fi"
+            RESULT_VARIABLE copy_result
+        )
+endif()
 
 # Pull in SDK (must be before project)
 include(pico_sdk_import.cmake)

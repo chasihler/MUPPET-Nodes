@@ -33,6 +33,7 @@ static void touchpad_read(lv_indev_drv_t * indev_drv, lv_indev_data_t * data);
  *  STATIC VARIABLES
  **********************/
 lv_indev_t * indev_touchpad;
+static volatile bool touch_event_pending;
 
 
 void lv_port_indev_init(void)
@@ -64,6 +65,13 @@ void lv_port_indev_init(void)
     indev_touchpad = lv_indev_drv_register(&indev_drv);
 }
 
+bool lv_port_indev_consume_touch(void)
+{
+    bool pending = touch_event_pending;
+    touch_event_pending = false;
+    return pending;
+}
+
 
 /*Will be called by the library to read the touchpad*/
 static void touchpad_read(lv_indev_drv_t * indev_drv, lv_indev_data_t * data)
@@ -81,6 +89,7 @@ static void touchpad_read(lv_indev_drv_t * indev_drv, lv_indev_data_t * data)
         last_x = touch_data.coords[0].x;
         last_y = touch_data.coords[0].y;
         data->state = LV_INDEV_STATE_PR;
+        touch_event_pending = true;
     }
     else {
         data->state = LV_INDEV_STATE_REL;

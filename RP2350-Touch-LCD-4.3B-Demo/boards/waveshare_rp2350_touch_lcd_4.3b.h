@@ -14,8 +14,6 @@
 #ifndef _BOARDS_WAVESHARE_RP2350_TOUCH_LCD_4_3B
 #define _BOARDS_WAVESHARE_RP2350_TOUCH_LCD_4_3B
 
-pico_board_cmake_set(PICO_PLATFORM, rp2350)
-
 // For board detection
 #define WAVESHARE_RP2350_TOUCH_LCD_4_3B
 

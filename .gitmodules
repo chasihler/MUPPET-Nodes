@@ -1,0 +1,12 @@
+[submodule "MUPPET_Node3_AdvancedSensors_v1.0a/Muppet-Class-Node-3"]
+	path = MUPPET_Node3_AdvancedSensors_v1.0a/Muppet-Class-Node-3
+	url = https://github.com/chasihler/Muppet-Class-Node-3.git
+[submodule "MUPPET_Node4_v0_1a/Muppet-Class-Node-4"]
+	path = MUPPET_Node4_v0_1a/Muppet-Class-Node-4
+	url = https://github.com/chasihler/Muppet-Class-Node-4.git
+[submodule "muppet_core/Muppet-Class-Core-Robot-Libraries"]
+	path = muppet_core/Muppet-Class-Core-Robot-Libraries
+	url = https://github.com/chasihler/Muppet-Class-Core-Robot-Libraries.git
+[submodule "RP2350-Touch-LCD-4.3B-Demo/libraries/no-OS-FatFS-SD-SDIO-SPI-RPi-Pico"]
+	path = RP2350-Touch-LCD-4.3B-Demo/libraries/no-OS-FatFS-SD-SDIO-SPI-RPi-Pico
+	url = https://github.com/carlk3/no-OS-FatFS-SD-SDIO-SPI-RPi-Pico.git

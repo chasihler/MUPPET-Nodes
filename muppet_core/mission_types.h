@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include "muppet_types.h"
 
 // ============================================================================
 // Mission step types and enums
@@ -49,18 +50,6 @@ enum TaskId {
 // -----------------------------------------------------------------------------
 // Mission identifiers (Node-1 canonical)
 // -----------------------------------------------------------------------------
-enum MissionID : uint8_t {
-    MISSION_NONE = 0,
-    MISSION_SBC1,
-    MISSION_SBC2,
-    MISSION_SBC3,
-    MISSION_PCC,
-    MISSION_TEST,
-    MISSION_MAGELLAN,
-    MISSION_COUNT
-};
-
-
 // -----------------------------------------------------------------------------
 // Mission actions
 // -----------------------------------------------------------------------------

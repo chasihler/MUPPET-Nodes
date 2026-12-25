@@ -4,6 +4,7 @@
 static bsp_touch_info_t *g_touch_info;
 static bsp_touch_interface_t *g_touch_if;
 static bool g_gt911_irq_flag = false;
+static bool g_gt911_ready = false;
 
 
 bsp_touch_interface_t *bsp_gt911_get_touch_interface(void)
@@ -11,15 +12,20 @@ bsp_touch_interface_t *bsp_gt911_get_touch_interface(void)
     return g_touch_if;
 }
 
-
-void bsp_gt911_reg_read_byte(uint16_t reg_addr, uint8_t *data, size_t len)
+bool bsp_gt911_is_ready(void)
 {
-    bsp_i2c_read_reg16(GT911_DEVICE_ADDR, reg_addr, data, len);
+    return g_gt911_ready;
 }
 
-void bsp_gt911_reg_write_byte(uint16_t reg_addr, uint8_t *data, size_t len)
+
+static int bsp_gt911_reg_read_byte(uint16_t reg_addr, uint8_t *data, size_t len)
 {
-    bsp_i2c_write_reg16(GT911_DEVICE_ADDR, reg_addr, data, len);
+    return bsp_i2c_read_reg16_timeout(GT911_DEVICE_ADDR, reg_addr, data, len, 20000);
+}
+
+static int bsp_gt911_reg_write_byte(uint16_t reg_addr, uint8_t *data, size_t len)
+{
+    return bsp_i2c_write_reg16_timeout(GT911_DEVICE_ADDR, reg_addr, data, len, 20000);
 }
 
 static void bsp_gt911_get_rotation(uint16_t *rotation)
@@ -89,16 +95,15 @@ static bool bsp_gt911_get_touch_data(bsp_touch_data_t *data)
 
 void bsp_gt911_read(void)
 {
-    uint8_t buffer[41];
-    if (g_gt911_irq_flag == false)
+    uint8_t buffer[41] = {0};
+    g_gt911_irq_flag = false;
+
+    if (bsp_gt911_reg_read_byte(GT911_EREG_READ_XY, buffer, 1) != 1 ||
+        bsp_gt911_reg_write_byte(GT911_EREG_READ_XY, (uint8_t[]){0x00}, 1) != 3)
     {
         g_touch_info->data.points = 0;
         return;
     }
-    g_gt911_irq_flag = false;
-
-    bsp_gt911_reg_read_byte(GT911_EREG_READ_XY, buffer, 1);
-    bsp_gt911_reg_write_byte(GT911_EREG_READ_XY, (uint8_t[]){0x00}, 1);
     if ((buffer[0] & 0x80) == 0)
     {
         
@@ -107,7 +112,11 @@ void bsp_gt911_read(void)
     }
     g_touch_info->data.points = buffer[0] & 0x0f;
     g_touch_info->data.points = g_touch_info->data.points > GT911_LCD_TOUCH_MAX_POINTS ? GT911_LCD_TOUCH_MAX_POINTS : g_touch_info->data.points;
-    bsp_gt911_reg_read_byte(GT911_EREG_READ_XY + 1, &buffer[1], 8 * g_touch_info->data.points);
+    if (bsp_gt911_reg_read_byte(GT911_EREG_READ_XY + 1, &buffer[1], 8 * g_touch_info->data.points) != 8 * g_touch_info->data.points)
+    {
+        g_touch_info->data.points = 0;
+        return;
+    }
     
     for (int i = 0; i < g_touch_info->data.points; i++)
     {
@@ -198,20 +207,31 @@ void bsp_gt911_init(void)
     gpio_put(BSP_GT911_INT_PIN, 0);
     bsp_gt911_reset();
 
-    do
+    bool controller_found = false;
+    for (uint8_t attempt = 0; attempt < 5; attempt++)
     {
-        bsp_gt911_reg_read_byte(GT911_REG_PRODUCT_ID, data, 4);
+        memset(data, 0, sizeof(data));
 
-        if (strstr((char *)data, "911"))
+        if (bsp_gt911_reg_read_byte(GT911_REG_PRODUCT_ID, data, sizeof(data)) == sizeof(data) &&
+            memcmp(data, "911", 3) == 0)
         {
             printf("GT911_ID:%s\r\n", data);
+            controller_found = true;
             break;
         }
-        else
-            printf("Not found GT911!!\r\n");
 
-        sleep_ms(1000);
-    } while (1);
+        sleep_ms(100);
+    }
+
+    if (!controller_found)
+    {
+        g_gt911_ready = false;
+        printf("GT911 not found; continuing without touch input\r\n");
+        g_touch_info->data.points = 0;
+        return;
+    }
+
+    g_gt911_ready = true;
     gpio_set_dir(BSP_GT911_INT_PIN, GPIO_IN);
     gpio_pull_up(BSP_GT911_INT_PIN);
     gpio_set_irq_enabled_with_callback(BSP_GT911_INT_PIN, GPIO_IRQ_EDGE_FALL, true, touch_irq_callbac);

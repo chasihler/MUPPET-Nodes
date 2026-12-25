@@ -7,3 +7,7 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/sd_card_sdio)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/lvgl)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/rs485)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/button)
+add_subdirectory(
+	${CMAKE_CURRENT_LIST_DIR}/../../MUPPET_Node6_v0_1a
+	${CMAKE_CURRENT_BINARY_DIR}/node6_hmi
+)

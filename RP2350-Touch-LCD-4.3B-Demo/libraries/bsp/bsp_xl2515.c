@@ -73,7 +73,7 @@ static void gpio_callback(uint gpio, uint32_t events)
     }
 }
 
-void bsp_xl2515_init(xl2515_rate_kbps_t rate_kbps)
+static void bsp_xl2515_init_with_filter(xl2515_rate_kbps_t rate_kbps, bool receive_all)
 {
     uint8_t can_rate_arr[10][3] = {
         {0xBF, 0xFF, 0x87},
@@ -125,7 +125,7 @@ void bsp_xl2515_init(xl2515_rate_kbps_t rate_kbps)
     // #Set RX
     xl2515_write_reg_byte(RXB0SIDH, 0x00);
     xl2515_write_reg_byte(RXB0SIDL, 0x60);
-    xl2515_write_reg_byte(RXB0CTRL, 0x00); // To receive all IDs, change this to 0x60
+    xl2515_write_reg_byte(RXB0CTRL, receive_all ? 0x60 : 0x00);
     xl2515_write_reg_byte(RXB0DLC, DLC_8);
 
     xl2515_write_reg_byte(RXF0SIDH, (filter_id >> 3) & 0XFF);
@@ -144,6 +144,16 @@ void bsp_xl2515_init(xl2515_rate_kbps_t rate_kbps)
         printf("OPMODE_NORMAL\r\n");
         xl2515_write_reg_byte(CANCTRL, REQOP_NORMAL | CLKOUT_ENABLED); // #set normal mode
     }
+}
+
+void bsp_xl2515_init(xl2515_rate_kbps_t rate_kbps)
+{
+    bsp_xl2515_init_with_filter(rate_kbps, false);
+}
+
+void bsp_xl2515_init_all(xl2515_rate_kbps_t rate_kbps)
+{
+    bsp_xl2515_init_with_filter(rate_kbps, true);
 }
 
 void bsp_xl2515_send(uint32_t can_id, uint8_t *data, uint8_t len)
@@ -177,23 +187,25 @@ bool bsp_xl2515_recv(uint32_t *can_id, uint8_t *data, uint8_t *len)
     }
     g_xl2515_recv_flag = false;
 
+    if ((xl2515_read_reg_byte(CANINTF) & 0x01) == 0)
+    {
+        return false;
+    }
+
     uint8_t sid_h = xl2515_read_reg_byte(RXB0SIDH);
     uint8_t sid_l = xl2515_read_reg_byte(RXB0SIDL);
     *can_id = (sid_h << 3) | (sid_l >> 5);
 
-    while (1)
+    *len = xl2515_read_reg_byte(RXB0DLC) & 0x0F;
+    if (*len > 8)
     {
-        if (xl2515_read_reg_byte(CANINTF) & 0x01)
-        {
-            *len = xl2515_read_reg_byte(RXB0DLC);
-            // printf("len = %d\r\n", len);
-            for (uint8_t i = 0; i < *len; i++)
-            {
-                data[i] = xl2515_read_reg_byte(RXB0D0 + i);
-                // printf("rx buf =%d\r\n",CAN_RX_Buf[i]);
-            }
-            break;
-        }
+        xl2515_write_reg_byte(CANINTF, 0);
+        return false;
+    }
+
+    for (uint8_t i = 0; i < *len; i++)
+    {
+        data[i] = xl2515_read_reg_byte(RXB0D0 + i);
     }
 
     xl2515_write_reg_byte(CANINTF, 0);

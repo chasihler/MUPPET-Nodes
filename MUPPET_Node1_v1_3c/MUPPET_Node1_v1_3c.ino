@@ -5066,6 +5066,8 @@ static void txHeartbeat() {
 
   uint8_t b[1] = { 0x55 };
   muppet_can_send(mcp, CAN_NODE1_HEARTBEAT, b, 1);
+    uint8_t mode = static_cast<uint8_t>(robotMode());
+    muppet_can_send(mcp, CAN_SYSTEM_MODE, &mode, 1);
   ledFlashTx();
 }
 

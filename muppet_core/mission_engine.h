@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include "muppet_core.h"
+#include "muppet_types.h"
 
 // ============================================================================
 // Optional UI hook (implemented by Node firmware)
@@ -10,16 +11,6 @@ void uiNotifyStateChange();   // ← declaration ONLY
 // ============================================================================
 // Robot operating mode enum
 // ============================================================================
-enum class RobotMode : uint8_t {
-    BOOT = 0,
-    STBY,
-    WAIT,
-    RC,
-    AUTO,
-    FAULT,
-    ESTOP
-};
-
 // ============================================================================
 // RobotMode state
 // ============================================================================

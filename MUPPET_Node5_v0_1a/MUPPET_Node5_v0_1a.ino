@@ -31,6 +31,7 @@
 #include <SparkFun_Qwiic_Buzzer_Arduino_Library.h>
 
 #include "mission_engine.h"        // must come BEFORE muppet_display.h and oled_manager.h
+#include "muppet_types.h"
 #include "muppet_display.h"
 #include "oled_manager.h"
 
@@ -110,17 +111,6 @@ static GamepadState gp;
 // -----------------------------------------------------------------------------
 // Mission identifiers (MUST match Node 1)
 // -----------------------------------------------------------------------------
-enum MissionID : uint8_t {
-    MISSION_NONE = 0,
-    MISSION_SBC1,
-    MISSION_SBC2,
-    MISSION_SBC3,
-    MISSION_PCC,
-    MISSION_TEST,
-    MISSION_MAGELLAN,
-    MISSION_COUNT
-};
-
 // -----------------------------------------------------------------------------
 // Mission state (Node 5 local shadow)
 // -----------------------------------------------------------------------------

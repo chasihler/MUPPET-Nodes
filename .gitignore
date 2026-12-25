@@ -26,3 +26,10 @@ cmake-build-*/
 
 # Editor backups
 *~
+
+# Local SSH key files
+/lab
+/lab.pub
+/id_ed25519*
+/id_rsa*
+*.pem
