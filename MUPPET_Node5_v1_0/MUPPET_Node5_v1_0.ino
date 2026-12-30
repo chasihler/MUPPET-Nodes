@@ -38,6 +38,7 @@
 #include "muppet_core.h"
 #include "muppet_can.h"
 #include "muppet_can_ids.h"
+#include "muppet_version.h"
 
 // -----------------------------------------------------------------------------
 // Debug flags
@@ -683,6 +684,11 @@ static void can_rx_pump() {
   uint8_t  len = muppet_can_receive(mcp, id, buf, sizeof(buf));
   if (!len) return;
 
+  if (len && id == CAN_NODE_QUERY && !mcp.packetExtended() && !mcp.packetRtr()) {
+      uint8_t reply[8];
+      if (MuppetVersion::respond(5, buf, len, reply))
+          muppet_can_send(mcp, CAN_NODE_REPLY, reply, sizeof reply);
+  }
   ledFlashRx();
   onCanFrame(id, buf, len);
 }
@@ -928,9 +934,12 @@ void setup() {
   Wire.begin();
   
   delay(200);
-  const char *FW_VERSION = "1.0a";
-  Serial.print(F("[BOOT] Mupper Node 5 FW "));
-  Serial.println(FW_VERSION);
+  Serial.print(F("[BOOT] Node5 FW "));
+  Serial.print(MuppetVersion::code >> 12);
+  Serial.print('.');
+  Serial.print((MuppetVersion::code >> 8) & 15);
+  Serial.print('.');
+  Serial.println(MuppetVersion::code & 255);
 
   // OLED
   if (!display.begin(0x3D)) {

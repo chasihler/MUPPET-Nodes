@@ -9,7 +9,7 @@
  *   - Sensor health + fault reporting
  *   - CAN heartbeat + telemetry
  *
- * Side ToF Notes:
+ * Gonzo uses gonzo_range.h. The following side ToF notes apply to legacy robots:
  *   - Uses PCA9548 I2C mux
  *   - ONE VL53L4CD driver instance
  *   - PCA port selects which physical sensor exists
@@ -28,13 +28,16 @@
 // -----------------------------------------------------------------------------
 // Robot Setup
 // -----------------------------------------------------------------------------
-#define MUPPET_ROBOT_PEPE
+#if !defined(MUPPET_ROBOT_PEPE) && !defined(MUPPET_ROBOT_SCOOTER) && !defined(MUPPET_ROBOT_ROBIN) && !defined(MUPPET_ROBOT_ELECTRIC_MAYHEM) && !defined(MUPPET_ROBOT_GONZO)
+#define MUPPET_ROBOT_GONZO
+#endif
 #include "robots_def.h"
 
 // -----------------------------------------------------------------------------
 // Includes
 // -----------------------------------------------------------------------------
 #include <Arduino.h>
+#include <stdarg.h>
 #include <Wire.h>
 #include <Adafruit_MCP2515.h>
 #include <SparkFun_Qwiic_Buzzer_Arduino_Library.h>
@@ -42,12 +45,13 @@
 #include "muppet_core.h"
 #include "muppet_can.h"
 #include "muppet_can_ids.h"
+#include "muppet_version.h"
 
 #if ROBOT_HAS_NAV_GPS
   #include <SparkFun_u-blox_GNSS_Arduino_Library.h>
 #endif
 
-#if ROBOT_HAS_TOF_FRONT
+#if ROBOT_HAS_TOF_FRONT && !defined(ROBOT_GONZO)
   #include <Adafruit_VL53L1X.h>
 #endif
 
@@ -55,28 +59,74 @@
   #include <Adafruit_BNO08x.h>
 #endif
 
-// Side ToF (temporary force-on)
+// The legacy side pair and Gonzo front use the same ST driver.
+#if defined(ROBOT_GONZO)
+#define ROBOT_HAS_TOF_SIDE 0
+#else
 #define ROBOT_HAS_TOF_SIDE 1
-#if ROBOT_HAS_TOF_SIDE
-  #include <vl53l4cd_class.h>
 #endif
+#include <vl53l4cd_class.h>
 
 // -----------------------------------------------------------------------------
 // Hardware Objects
 // -----------------------------------------------------------------------------
-Adafruit_MCP2515 CANbus(PIN_CAN_CS);
+// Count driver results for every Node 2 sender, including the range driver.
+class SpinCan : public Adafruit_MCP2515 {
+public:
+  using Adafruit_MCP2515::Adafruit_MCP2515;
+  uint32_t sent = 0, failed = 0, received = 0, queries = 0;
+  bool started = false;
+  int endPacket() override {
+    const int ok = Adafruit_MCP2515::endPacket();
+    if (ok) ++sent;
+    else ++failed;
+    return ok;
+  }
+
+  // MCP25625 READ, called only between driver transactions on the main loop.
+  uint8_t diagnosticRegister(uint8_t address) {
+    SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+    digitalWrite(PIN_CAN_CS, LOW);
+    SPI.transfer(0x03);
+    SPI.transfer(address);
+    uint8_t value = SPI.transfer(0);
+    digitalWrite(PIN_CAN_CS, HIGH);
+    SPI.endTransaction();
+    return value;
+  }
+};
+SpinCan CANbus(PIN_CAN_CS);
 QwiicBuzzer      buzzer;
 
 #if ROBOT_HAS_NAV_GPS
 SFE_UBLOX_GNSS   myGNSS;
 #endif
 
-#if ROBOT_HAS_TOF_FRONT
+#if ROBOT_HAS_TOF_FRONT && !defined(ROBOT_GONZO)
 Adafruit_VL53L1X tof;
 #endif
 
 #if ROBOT_HAS_IMU
+#if defined(ROBOT_GONZO)
+// Single SH2 client. begin_I2C can fail *before* _init on a missing address.
+// Once _init starts the Adafruit driver allocates its SHTP session, even
+// when the subsequent product ID request fails. Release it before reuse.
+class SpinImu : public Adafruit_BNO08x {
+  bool session = false;
+  bool _init(int32_t id) override {
+    session = true;
+    return Adafruit_BNO08x::_init(id);
+  }
+public:
+  bool reachedSH2() const { return session; }
+  void releaseSession() {
+    if (session) { sh2_close(); session = false; }
+  }
+};
+SpinImu imu;
+#else
 Adafruit_BNO08x imu;
+#endif
 #endif
 
 // -----------------------------------------------------------------------------
@@ -91,6 +141,9 @@ float imu_roll_deg           = 0.0f;
 float imu_heading_deg        = 0.0f;  // yaw with zero offset
 float imu_heading_offset_deg = 0.0f;
 
+static bool imuOnline, imuSample, newTilt, newHeading;
+static uint32_t sampleAt;
+static uint8_t lastSequence;
 static bool imuFastMode = false;
 
 static uint8_t cal_system = 0;
@@ -150,6 +203,10 @@ static constexpr uint8_t SM_TOF_SIDE  = 1 << 4;
 // -----------------------------------------------------------------------------
 // PCA + Side ToF
 // -----------------------------------------------------------------------------
+#if defined(ROBOT_GONZO)
+#include "gonzo_range.h"
+constexpr uint8_t offered = SM_BUZZER | SM_IMU | SM_TOF_FRONT | SM_TOF_SIDE;
+#else
 #define PCAADDR        0x70
 #define PCA_TOF_LEFT   2
 #define PCA_TOF_RIGHT  3
@@ -196,8 +253,7 @@ static bool initSideTof(uint8_t pca_port)
 #endif
 
 // -----------------------------------------------------------------------------
-// CAN Helpers
-// -----------------------------------------------------------------------------
+#endif
 static void updateSensorFault(uint8_t bit, bool ok)
 {
   if (!ok) sensorFault |= bit;
@@ -235,6 +291,18 @@ static void sendIrRightInvalid()
 // -----------------------------------------------------------------------------
 static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
 {
+#if defined(ROBOT_GONZO)
+  if (id == CAN_BUZZER_COMMAND && len == 1 && buzzerOK) {
+    const uint8_t tone = data[0];
+    if (tone == 0) buzzer.off();
+    else if (tone == 1 || tone == 2 || tone == 9) {
+      buzzerOK = buzzer.configureBuzzer(tone == 9 ? 500 : tone == 2 ? 1800 : 1000,
+                  tone == 1 ? 90 : 250, SFE_QWIIC_BUZZER_VOLUME_MID) == ksfTkErrOk &&
+                 buzzer.on() == ksfTkErrOk;
+    }
+    return;
+  }
+#endif
 #if DEBUG_CANRX
   Serial.print(F("[CAN RX] ID=0x"));
   Serial.print(id, HEX);
@@ -354,9 +422,22 @@ static void quatToEuler(float qw, float qx, float qy, float qz,
 #endif
 
 #if ROBOT_HAS_IMU
+static bool enableOrientation() {
+  const bool ok = imu.enableReport(SH2_ARVR_STABILIZED_GRV, 10000);
+  imu.enableReport(SH2_ACCELEROMETER, 100000);
+  imu.enableReport(SH2_GYROSCOPE_CALIBRATED, 100000);
+  return ok;
+}
+
 static void imu_poll()
 {
-  sh2_SensorValue_t val;
+  if (!imuOnline) return;
+  if (imu.wasReset()) {
+    imuSample = newTilt = newHeading = false;
+    imuOnline = enableOrientation();
+    if (!imuOnline) return;
+  }
+  static sh2_SensorValue_t val = {};
   uint32_t startUs   = micros();
   uint8_t  processed = 0;
 
@@ -364,7 +445,14 @@ static void imu_poll()
 
     switch (val.sensorId) {
 
-      case SH2_ARVR_STABILIZED_GRV:
+      case SH2_ARVR_STABILIZED_GRV: {
+        const auto &q = val.un.arvrStabilizedGRV;
+        const float norm = q.real*q.real + q.i*q.i + q.j*q.j + q.k*q.k;
+        if (!isfinite(norm) || norm < 0.9f || norm > 1.1f ||
+            (imuSample && val.sequence == lastSequence)) break;
+        lastSequence = val.sequence;
+        sampleAt = millis();
+        imuSample = newTilt = newHeading = true;
         quatToEuler(
           val.un.arvrStabilizedGRV.real,
           val.un.arvrStabilizedGRV.i,
@@ -386,6 +474,7 @@ static void imu_poll()
         cal_system = (val.status & 0x03);
         break;
 
+      }
       case SH2_ACCELEROMETER:
         cal_accel = (val.status & 0x03);
         break;
@@ -448,10 +537,10 @@ static void sendImuHealth()
   buf[2] = cal_gyro;
 
   uint8_t flags = 0;
-  flags |= 0x01;                       // IMU present
+  if (imuOnline) flags |= 0x01;                       // IMU present
   if (cal_system >= 2) flags |= 0x02;  // fusion OK
   if (imuFastMode)     flags |= 0x04;  // fast mode
-  flags |= 0x08;                       // data fresh (we’re alive)
+  if (imuSample && millis()-sampleAt < 250) flags |= 0x08;
 
   buf[3] = flags;
 
@@ -491,38 +580,54 @@ else if (id == CAN_IMU_CONTROL && len >= 1) {
 // -----------------------------------------------------------------------------
 // Setup
 // -----------------------------------------------------------------------------
+#if defined(ROBOT_GONZO)
+#include "gonzo_startup.h"
+#endif
 void setup()
 {
   Serial.begin(115200);
-  delay(6500);
-  Serial.println(F("[Node2] Booting Node2 v1.1d"));
+  pinMode(LED_BUILTIN, OUTPUT);
+  Serial.printf("[Node2] %s FW %u.%u.%u\n", ROBOT.name, unsigned(MuppetVersion::code >> 12),
+                unsigned(MuppetVersion::code >> 8 & 15), unsigned(MuppetVersion::code & 255));
 
   Wire.begin();
+#if defined(ROBOT_GONZO)
+  Wire.setClock(GonzoSpin::busHz);
+  Wire.setTimeout(25, true); // Arduino-Pico milliseconds, recover after timeout
+#else
   Wire.setClock(400000);
+#endif
 
-  if (!muppet_can_begin(CANbus))
+#if defined(PIN_CAN_STANDBY) && defined(PIN_CAN_RESET)
+  pinMode(PIN_CAN_STANDBY, OUTPUT);
+  digitalWrite(PIN_CAN_STANDBY, LOW);
+  pinMode(PIN_CAN_RESET, OUTPUT);
+  digitalWrite(PIN_CAN_RESET, LOW);
+  delay(2);
+  digitalWrite(PIN_CAN_RESET, HIGH);
+  delay(10);
+#endif
+  CANbus.started = muppet_can_begin(CANbus);
+  if (!CANbus.started)
     Serial.println(F("[Node2] CAN init FAILED"));
   else
     Serial.println(F("[Node2] CAN init OK"));
 
 
-#if ROBOT_HAS_IMU
-if (!imu.begin_I2C()) {
-  updateSensorFault(SM_IMU, false);
-  Serial.println("[Node2] IMU Fail");
-} else {
-  imu.enableReport(SH2_ARVR_STABILIZED_GRV, 10000);
-  imu.enableReport(SH2_ACCELEROMETER,        100000);
-  imu.enableReport(SH2_GYROSCOPE_CALIBRATED, 100000);
+#if defined(ROBOT_GONZO)
+  SpinStartup::begin();
+#elif ROBOT_HAS_IMU
+  imuOnline = imu.begin_I2C();
+  if (imuOnline) {
+    imu.wasReset();
+    imuOnline = enableOrientation();
+  }
+  if (imuOnline) sensorMap |= SM_IMU;
+  updateSensorFault(SM_IMU, imuOnline);
+  Serial.println(imuOnline ? "IMU initialized" : "IMU unavailable");
+#endif
 
-  sensorMap |= SM_IMU;
-  updateSensorFault(SM_IMU, true);
-  Serial.println("[Node2] IMU Initialized");
-}
-#endif  
-
-
-#if ROBOT_HAS_TOF_FRONT
+#if ROBOT_HAS_TOF_FRONT && !defined(ROBOT_GONZO)
   pcaselect(1);
   if (tof.begin(0x29, &Wire)) {
     tof.setTimingBudget(50);
@@ -569,17 +674,48 @@ if (!imu.begin_I2C()) {
 void loop() {
   uint32_t now = millis();
 
-  // ---- CAN RX ----
-{
+#if ROBOT_HAS_IMU
+  imu_poll();
+#if defined(ROBOT_GONZO)
+  SpinStartup::tick(millis());
+#endif
+  now = millis();
+  if (imuSample && now-sampleAt >= 250) imuSample = newTilt = newHeading = false;
+#endif
+#if defined(ROBOT_GONZO)
+  const uint8_t available = SpinRange::available(now) | (imuSample ? SM_IMU : 0) |
+                            (buzzerOK ? SM_BUZZER : 0);
+  const uint8_t missing = offered & ~available;
+  if (missing != sensorFault) {
+    sensorFault = missing;
+    muppet_can_send(CANbus,CAN_NODE2_SENSOR_FAULT,&sensorFault,1);
+  }
+#endif
+  // Drain both MCP25625 buffers, bounded so sensor service still runs.
+  for (unsigned slot=0; slot<2; ++slot) {
   uint16_t id;
   uint8_t buf[8];
   uint8_t len = muppet_can_receive(CANbus, id, buf, 8);
 
-  if (len > 0) {
+  if (!len && CANbus.packetId() < 0) break;
+  if (len > 0 && !CANbus.packetExtended() && !CANbus.packetRtr()) {
     digitalWrite(LED_BUILTIN, HIGH);
+    ++CANbus.received;
     ledRxOn = true;
     ledRxOffTime = now + LED_RX_FLASH_MS;
 
+    if (id == CAN_NODE_QUERY) {
+        uint8_t reply[8];
+        if (MuppetVersion::respond(2, buf, len, reply)) {
+#if defined(ROBOT_GONZO)
+          ++CANbus.queries;
+          reply[2] = SpinStartup::stage < SpinStartup::Count ? 0 : !imuSample ? 3 : missing ? 2 : 1;
+          reply[3] = offered;
+          reply[4] = available;
+#endif
+          muppet_can_send(CANbus, CAN_NODE_REPLY, reply, sizeof reply);
+        }
+    }
     onCanFrame(id, buf, len);
   }
 }
@@ -603,18 +739,19 @@ void loop() {
 #endif
 
 #if ROBOT_HAS_IMU
-imu_poll();
 
 uint32_t imuTxInterval = imuFastMode ? IMU_TX_MS_FAST : IMU_TX_MS_NORMAL;
 bool imuDidTx = false;
 
-if (now - lastImuTxMs >= imuTxInterval) {
+if (newHeading && now - lastImuTxMs >= imuTxInterval) {
+  newHeading = false;
   lastImuTxMs = now;
   sendImuHeading();
   imuDidTx = true;
 }
 
-if (now - lastImuTiltTxMs >= IMU_TILT_TX_MS) {
+if (newTilt && now - lastImuTiltTxMs >= IMU_TILT_TX_MS) {
+  newTilt = false;
   lastImuTiltTxMs = now;
   sendImuTilt();
   imuDidTx = true;
@@ -632,7 +769,9 @@ if (imuDidTx) {
 #endif
 
 // ---- Front ToF ----
-#if ROBOT_HAS_TOF_FRONT
+#if defined(ROBOT_GONZO)
+SpinRange::poll(now);
+#elif ROBOT_HAS_TOF_FRONT
 pcaselect(1);
 if (tofOK && (now - lastTofMs >= TOF_POLL_MS)) {
   lastTofMs = now;
@@ -673,6 +812,31 @@ if (tofOK && (now - lastTofMs >= TOF_POLL_MS)) {
   pollSideTof(now);
 #endif
 
+#if DEBUG_CAN
+  // Repeat boot state after USB enumeration. Do not wait for a serial host.
+  static uint32_t lastDiagnostic = 0;
+  if (now - lastDiagnostic >= 1000 && Serial) {
+    lastDiagnostic = now;
+    Serial.printf("[Node2] FW=%u.%u.%u map=%02X faults=%02X IMU=%s sampleAge=%lu ms roll=%.1f pitch=%.1f\n",
+      unsigned(MuppetVersion::code >> 12), unsigned(MuppetVersion::code >> 8 & 15),
+      unsigned(MuppetVersion::code & 255), sensorMap, sensorFault,
+      imuSample ? "fresh" : "missing", (unsigned long)(now-sampleAt), imu_roll_deg, imu_pitch_deg);
+#if defined(ROBOT_GONZO)
+    Serial.printf("[I2C] SDA=%d SCL=%d timeoutFlags=%lu\n",digitalRead(PIN_WIRE0_SDA),
+                  digitalRead(PIN_WIRE0_SCL),(unsigned long)SpinStartup::timeoutFlags);
+    Serial.printf("[Range] front=%s status=%u sideID=%d\n",
+                  SpinRange::reason,SpinRange::rangeStatus,SpinRange::sideOK);
+#endif
+    Serial.printf("[CAN] init=%s bitrate=%lu txOK=%lu txFail=%lu rxData=%lu queries=%lu STAT=%02X EFLG=%02X TEC=%u REC=%u CNF=%02X/%02X/%02X\n",
+      CANbus.started ? "OK" : "FAIL", (unsigned long)MUPPET_CAN_BAUD,
+      (unsigned long)CANbus.sent, (unsigned long)CANbus.failed,
+      (unsigned long)CANbus.received, (unsigned long)CANbus.queries,
+      CANbus.diagnosticRegister(0x0e), CANbus.diagnosticRegister(0x2d),
+      CANbus.diagnosticRegister(0x1c), CANbus.diagnosticRegister(0x1d),
+      CANbus.diagnosticRegister(0x2a), CANbus.diagnosticRegister(0x29),
+      CANbus.diagnosticRegister(0x28));
+  }
+#endif
   // ---- LED decay ----
   if (ledRxOn && now >= ledRxOffTime) {
     ledRxOn = false;

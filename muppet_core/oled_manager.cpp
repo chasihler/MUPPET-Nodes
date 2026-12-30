@@ -198,7 +198,9 @@ void oled_update(
     {
         oled->setTextSize(2);
         oled->setCursor(0, 0);
-        oled->print(F("STBY"));
+        if (mode == RobotMode::RC_SELECTED) oled->print(F("RC SEL"));
+        else if (mode == RobotMode::RC) oled->print(F("RC ARM"));
+        else oled->print(F("STBY"));
 
         oled->setTextSize(1);
         oled->setCursor(0, 24);

@@ -6,14 +6,15 @@
 // ============================================================================
 // ODrive S1 CANSimple helper for ScooterMini
 // Firmware: S1 0.6.11
-// Node IDs: LEFT=1, RIGHT=2
+// Node IDs: port / starboard follow the fleet profile
 // ============================================================================
 
 // ---------------------------------------------------------------------------
 // Node IDs
 // ---------------------------------------------------------------------------
-static constexpr uint8_t ODRV_AXIS_LEFT  = 1;
-static constexpr uint8_t ODRV_AXIS_RIGHT = 2;
+#include "drive_addresses.h"
+static constexpr uint8_t ODRV_AXIS_LEFT  = FleetDrive::port;
+static constexpr uint8_t ODRV_AXIS_RIGHT = FleetDrive::starboard;
 
 // ---------------------------------------------------------------------------
 // CANSimple Command IDs (cmd_id)

@@ -1,8 +1,8 @@
 [submodule "MUPPET_Node3_AdvancedSensors_v1.0a/Muppet-Class-Node-3"]
-	path = MUPPET_Node3_AdvancedSensors_v1.0a/Muppet-Class-Node-3
+	path = MUPPET_Node3_v1_0/Muppet-Class-Node-3
 	url = https://github.com/chasihler/Muppet-Class-Node-3.git
 [submodule "MUPPET_Node4_v0_1a/Muppet-Class-Node-4"]
-	path = MUPPET_Node4_v0_1a/Muppet-Class-Node-4
+	path = MUPPET_Node4_v1_0/Muppet-Class-Node-4
 	url = https://github.com/chasihler/Muppet-Class-Node-4.git
 [submodule "muppet_core/Muppet-Class-Core-Robot-Libraries"]
 	path = muppet_core/Muppet-Class-Core-Robot-Libraries

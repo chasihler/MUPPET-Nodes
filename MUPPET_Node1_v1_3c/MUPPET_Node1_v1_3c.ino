@@ -1,8 +1,9 @@
 /* ========================================================================== *
  *  Mobile Unified Platform for Precision Exploration & Tasks
- *  MUPPET_Node1_v1.3a.ino
+ *  MUPPET_Node1_v1_3c.ino
  *  Main Controller – MUPPET Platform (Node 1)
  *  MCEN — Mission Control ENgine
+ *  Version 1.3c
  *  Node 1:
  *    - CAN master (ODrive, Node2 sensors, Pi)
  *    - RC / Gamepad mixer
@@ -35,7 +36,14 @@
 
 
 // central robot definition
+// Pass one profile as a build-wide -D. Retain the historical IDE default.
+#if defined(MUPPET_ROBOT_GONZO)
+#error "Gonzo requires its own verified robots_def.h profile and board mapping"
+#elif defined(MUPPET_ROBOT_SCOOTER) + defined(MUPPET_ROBOT_ROBIN) + defined(MUPPET_ROBOT_PEPE) + defined(MUPPET_ROBOT_ELECTRIC_MAYHEM) > 1
+#error "Select only one MUPPET robot"
+#elif !defined(MUPPET_ROBOT_SCOOTER) && !defined(MUPPET_ROBOT_ROBIN) && !defined(MUPPET_ROBOT_ELECTRIC_MAYHEM) && !defined(MUPPET_ROBOT_PEPE)
 #define MUPPET_ROBOT_PEPE
+#endif
 #include "robots_def.h"
 
 #if ROBOT_USE_STEPPER
@@ -102,6 +110,7 @@ Adafruit_MCP2515 mcp(PIN_CAN_CS);
 #define BLUEFRUIT_UART_MODE_PIN        12    // Set to -1 if unused
 
 static uint32_t g_ble_ok_last_ms = 0;
+static bool bleReady = false;
 static constexpr uint32_t BLE_OK_INTERVAL_MS = 5000;
 
 /*=========================================================================
@@ -367,8 +376,6 @@ struct MissionRuntime {
     bool               active;
     bool               justStarted;
 
-    bool               finalizing;      // NEW
-    MissionAbortReason finalReason;     // NEW
     uint32_t           startMs;          // NEW
 };
 
@@ -440,12 +447,22 @@ struct IntentDeltaState
 // Manual prototypes (to block Arduino auto-prototype corruption)
 // -----------------------------------------------------------------------------
 
-static void requestMissionAbort(MissionAbortReason reason);
+static void onAuthorityTransition(MotionAuthority from, MotionAuthority to);
+static inline void missionSetIntent(float, float);
+static inline void driveStop();
+static inline void driveSetVelocity(float, float);
+static bool sentinelFresh(uint32_t);
+static void missionAbort(MissionAbortReason);
+static uint32_t selectedAt, headingAt;
+static bool faultBeforeStop;
+static bool sentinelActive, axesReceived, neutralReleased;
+static constexpr uint32_t SELECT_MS = 15000;
+static constexpr bool ENABLE_RC = false; // require periodic 0x300 before commissioning
 
 static void sendMissionStart(MissionID id);
 static void sendMissionStepStart(uint8_t stepIdx, const MissionStep &step);
 static void sendMissionStepEnd(uint8_t stepIdx, StepEndReason reason);
-static void advanceMissionStep(uint32_t now, StepEndReason reason);
+static void advanceMissionStep(uint32_t now);
 static void sendMissionSummary(MissionAbortReason reason);
 static void sendMissionFault(MissionAbortReason reason);
 
@@ -476,17 +493,6 @@ static void rcResetAccelState();
 // ============================================================================
 
 
-static void requestMissionAbort(MissionAbortReason reason)
-{
-    if (!g_mission.active || g_mission.finalizing)
-        return;
-
-    g_mission.finalizing = true;
-    g_mission.finalReason = reason;
-
-    // Stop motion immediately, but DO NOT tear down mission yet
-    missionSetIntent(0.0f, 0.0f);
-}
 
 // -----------------------------------------------------------------------------
 // Motion Authority Framework (Phase-2 foundation)
@@ -563,7 +569,7 @@ static constexpr uint32_t TOF_DBG_PERIOD_MS = 500; // 2 Hz
 
 // -----------------------------------------------------------------------------
 // RC freshness
-//  - Requires recent authoritative CAN_RC_DIAG
+//  - Requires both controls and link, independently timed
 //  - Requires RC to be ARMED
 // -----------------------------------------------------------------------------
 
@@ -574,7 +580,8 @@ static bool rcFresh(uint32_t now)
     if (g_rcArmState != RcArmState::ARMED)
         return false;
 
-    return (now - g_last_rc_ms) <= RC_FRESH_MS;
+    return ENABLE_RC && axesReceived && gp.connected &&
+           now - gp.lastRxMs <= RC_FRESH_MS && now - g_last_rc_ms <= RC_FRESH_MS;
 }
 
 
@@ -661,6 +668,7 @@ static void updateMotionAuthority(uint32_t now_ms)
     // ----------------------------------------------------------
     g_lastAuthority   = g_activeAuthority;
     g_activeAuthority = next;
+    onAuthorityTransition(g_lastAuthority, next);
 
     
 
@@ -703,7 +711,7 @@ static bool missionFresh(uint32_t now)
 
 static bool sentinelFresh(uint32_t now)
 {
-    return (now - g_last_sentinel_ms) < SENTINEL_FRESH_MS;
+    return sentinelActive && (now - g_last_sentinel_ms) < SENTINEL_FRESH_MS;
 }
 
 
@@ -1059,7 +1067,7 @@ float    enc2_hz = 0.0f;
 // Reliability threshold (Hz)
 static const float    ENC_MIN_HZ      = 5.0f;    // below this = bad
 static const uint32_t ENC_TIMEOUT_MS  = 300;     // last update too old
-static const uint32_t ENC_WD_TIMEOUT_MS = 5000;  // extended watchdog
+static constexpr uint32_t ENC_WD_TIMEOUT_MS = 500; // verify against loaded bus
 
 // Encoder watchdog arms only after first real motion command
 bool enc_wd_armed_after_motion = false;
@@ -1224,7 +1232,6 @@ static void oneshot_ledStatusOk();
 static void oneshot_ledStatusWarn();
 static void oneshot_ledStatusError();
 static void oneshot_requestVbatOnce();
-static void oneshot_clearTiltLatch();
 
 // Dispatch function: interprets a uint8 code and fires the sub-action.
 // Returns true even on unknown codes so the mission always advances.
@@ -1273,14 +1280,12 @@ static bool missionDoOneShot(uint8_t code)
             oneshot_requestVbatOnce();
             return true;
 
-        case OneShotOp::OS_CLEAR_TILT_LATCH:
-            oneshot_clearTiltLatch();
-            return true;
+        case OneShotOp::OS_CLEAR_TILT_LATCH: return false;
 
         default:
             Serial.print(F("[MISSION] ACT_ONESHOT: unknown code "));
             Serial.println(code);
-            return true;
+            return false;
     }
 }
 
@@ -1344,12 +1349,11 @@ static void sendMissionStepEnd(uint8_t stepIdx, StepEndReason reason) {
     muppet_can_send(mcp, CAN_MISSION_STEP_END, b, sizeof(b));
 }
 
-static void advanceMissionStep(uint32_t now, StepEndReason reason)
+static void advanceMissionStep(uint32_t now)
 {
-    // Emit semantic end-of-step
-    sendMissionStepEnd(g_mission.index, reason);
-
-    driveStopStepper();
+    // The caller owns END. Clear the outgoing intent before advancing.
+    missionSetIntent(0, 0);
+    mission_allows_sentinel = false;
     // Advance
     g_mission.index++;
     g_mission.stepStartMs = now;
@@ -1382,7 +1386,7 @@ static void completeMissionStep(uint32_t now, StepEndReason reason)
         now - g_stepRT.startMs
     );
 
-    advanceMissionStep(now, reason);
+    advanceMissionStep(now);
 
     // Reset runtime state for next step
     memset(&g_stepRT, 0, sizeof(g_stepRT));
@@ -1947,127 +1951,48 @@ static const MissionStep* resolveMissionTable(MissionID m, size_t &count);
 static void clearTiltFault();
 */
 
-// =====================================================
-// Motion Authority Engine (with Sentinel reasoning)
-// =====================================================
-// =====================================================
-// Motion Authority Engine (Sentinel-aware logging)
-// =====================================================
+// Mandatory inhibits apply to every motion source. Time comparisons tolerate wrap.
+static bool tiltReady(uint32_t now)
+{
+    return imu_fresh && now - imu_last_ms <= IMU_TIMEOUT_MS &&
+           fabsf(imu_roll_deg) < TILT_FAULT_DEG && fabsf(imu_pitch_deg) < TILT_FAULT_DEG;
+}
+
+static bool feedbackReady(uint32_t now)
+{
+#if ROBOT_USE_ODRIVE
+    return enc1_valid && enc2_valid && now - enc1_last_ms < ENC_WD_TIMEOUT_MS &&
+           now - enc2_last_ms < ENC_WD_TIMEOUT_MS && isfinite(encoderPos_L) &&
+           isfinite(encoderPos_R) && isfinite(encoderVel_L) && isfinite(encoderVel_R);
+#else
+    return true;
+#endif
+}
+
+static bool rangeReady(uint32_t now)
+{
+    return tof_front_valid && now - tof_front_last_ms <= TOF_FRONT_STALE_MS &&
+           tof_front_mm > TOF_HARD_STOP_MM && tof_front_mm < TOF_FRONT_MAX_VALID;
+}
+
+static bool motionReady(uint32_t now)
+{
+    return !robotIsFaulted() && !tiltFaultLatch && !bumperTriggered &&
+           tiltReady(now) && feedbackReady(now) && rangeReady(now);
+}
 
 static MotionAuthority resolveMotionAuthority(uint32_t now)
 {
-    MotionAuthority next = MotionAuthority::NONE;
-
-    const bool rcOk =
-        rcFresh(now) &&
-        (g_rcArmState == RcArmState::ARMED);
-
-    const bool missionOk =
-        g_mission.active;
-
-    const bool sentinelOk =
-        sentinelFresh(now) &&
-        (!missionOk || mission_allows_sentinel);
-
-    // Priority (highest → lowest)
-    if (rcOk)
-        next = MotionAuthority::RC;
-    else if (sentinelOk)
-        next = MotionAuthority::SENTINEL;
-    else if (missionOk)
-        next = MotionAuthority::MISSION;
-    else
-        next = MotionAuthority::NONE;
-
-    // ---- edge-triggered logging ONLY ----
-    if (next != g_activeAuthority)
-    {
-        Serial.print(F("[AUTH] "));
-        Serial.print(motionAuthorityToStr(g_activeAuthority));
-        Serial.print(F(" → "));
-        Serial.print(motionAuthorityToStr(next));
-
-        Serial.print(F(" | missionActive="));
-        Serial.print(g_mission.active);
-
-        Serial.print(F(" allowsSentinel="));
-        Serial.print(mission_allows_sentinel);
-
-        Serial.print(F(" sentinelFresh="));
-        Serial.print(sentinelFresh(now));
-
-        // --------------------------------------------------
-        // Sentinel takeover reasoning (semantic, enum-safe)
-        // --------------------------------------------------
-        if (next == MotionAuthority::SENTINEL)
-        {
-            Serial.print(F(" reason="));
-
-            switch (g_lastSentinelReason)
-            {
-                case SentinelReason::BUMPER_TRIGGERED:
-                    Serial.print(F("BUMPER"));
-                    break;
-
-                case SentinelReason::TOF_HARD_STOP:
-                    Serial.print(F("TOF_HARD_STOP"));
-                    break;
-
-                case SentinelReason::TOF_SOFT_LIMIT:
-                    Serial.print(F("TOF_SOFT_LIMIT"));
-                    break;
-
-                case SentinelReason::WALL_CONFIDENCE_LOW:
-                    Serial.print(F("WALL_CONFIDENCE_LOW"));
-                    break;
-
-                case SentinelReason::TOF_STALE:
-                    Serial.print(F("TOF_STALE"));
-                    break;
-
-                case SentinelReason::MANUAL_OVERRIDE:
-                    Serial.print(F("MANUAL_OVERRIDE"));
-                    break;
-
-                case SentinelReason::NONE:
-                default:
-                    Serial.print(F("UNKNOWN"));
-                    break;
-            }
-
-            Serial.print(F(" phase="));
-            Serial.print((int)g_sentinelPhase);
-        }
-
-        Serial.println();
-
-        g_lastAuthority   = g_activeAuthority;
-        g_activeAuthority = next;
-    }
-
-    return g_activeAuthority;
+    if (robotIsFaulted() || tiltFaultLatch) return MotionAuthority::ESTOP;
+    if (!motionReady(now)) return MotionAuthority::NONE;
+    if (robotModeIs(RobotMode::RC) && rcFresh(now)) return MotionAuthority::RC;
+    if (!robotModeIs(RobotMode::AUTO) || !g_mission.active)
+        return MotionAuthority::NONE;
+    if (mission_allows_sentinel && sentinelFresh(now)) return MotionAuthority::SENTINEL;
+    return MotionAuthority::MISSION;
 }
-// -----------------------------------------------------------------------------
-// Apply motion authority
-//  - Selects exactly one intent source
-//  - Calls drive backend exactly once
-//  - Logs selected source + commanded values
-// -----------------------------------------------------------------------------
 
-// -----------------------------------------------------------------------------
-// Apply Motion Authority
-//
-// Responsibilities:
-//   - Select exactly ONE motion intent source (already resolved)
-//   - Apply wheel velocities ONCE per loop
-//   - Capture final commanded values
-//   - Emit a single authoritative log line (edge-triggered)
-//
-// NOTE:
-//   - No arbitration logic here
-//   - No freshness checks here
-//   - No mode switching here
-// -----------------------------------------------------------------------------
+// Recheck the selected source at the final write boundary.
 static void applyMotionAuthority(uint32_t now_ms)
 {
     float vL = 0.0f;
@@ -2109,7 +2034,15 @@ static void applyMotionAuthority(uint32_t now_ms)
     // ----------------------------------------------------------
     // Apply to drive backend
     // ----------------------------------------------------------
-    driveSetVelocity(vL, vR);
+    if (resolveMotionAuthority(millis()) != g_activeAuthority ||
+        !isfinite(vL) || !isfinite(vR)) {
+        driveStop();
+        robotSetMode(RobotMode::FAULT);
+        if (g_mission.active) missionAbort(ABORT_SENSOR_LOSS);
+        return;
+    }
+    driveSetVelocity(constrain(vL, -ROBOT.max_speed_rev, ROBOT.max_speed_rev),
+                     constrain(vR, -ROBOT.max_speed_rev, ROBOT.max_speed_rev));
     odriveLastCommandMs = now_ms;
 
 log_and_exit:
@@ -2169,7 +2102,39 @@ log_and_exit:
 // MissionStart – initializes mission state (v0.2)
 // =====================================================
 
+static bool supportedPlan(MissionID id)
+{
+    size_t n = 0;
+    const MissionStep *steps = resolveMissionTable(id, n);
+    if (!steps || !n || n > 255 || steps[n-1].action != MissionAction::ACT_END) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const MissionStep &s = steps[i];
+        if (!isfinite(s.param) || !isfinite(s.param2)) return false;
+        switch (s.action) {
+            case MissionAction::ACT_DRIVE_FWD_TIME: if (!s.durationMs) return false; break;
+            case MissionAction::ACT_DRIVE_DIST:
+            case MissionAction::ACT_TURN_TO_HEADING:
+            case MissionAction::ACT_WALL_FOLLOW:
+            case MissionAction::ACT_WAIT_MS:
+            case MissionAction::ACT_STOP:
+            case MissionAction::ACT_BUZZER: break;
+            case MissionAction::ACT_TURN_RELATIVE: if (fabsf(s.param) > 180) return false; break;
+            case MissionAction::ACT_ONESHOT:
+                if (s.param < 0 || s.param > (float)OneShotOp::OS_BUZZER_ERROR ||
+                    s.param != floorf(s.param)) return false;
+                break;
+            case MissionAction::ACT_END: return i + 1 == n;
+            default: return false;
+        }
+    }
+    return false;
+}
+
 static void startMission(MissionID m) {
+  if (!supportedPlan(m) || !motionReady(millis()) || !robotModeIs(RobotMode::STBY)) return;
+  g_stepRT = {};
+  g_mission.startMs = millis();
+  missionSetIntent(0, 0);
   // Gate Magellan on nav-GPS capability
   if (!ROBOT_HAS_NAV_GPS && m == MISSION_MAGELLAN) {
     if (DBG_MISC) {
@@ -2239,20 +2204,12 @@ static inline void driveBegin()
 #if ROBOT_USE_STEPPER
     stepperDrive.begin();
 #else
-    // ODrive already initialized in setup()
+    // No automatic closed-loop request on boot. Axis enable requires commissioning.
 #endif
 }
 
 
-static void driveStopStepper() {
-    #if ROBOT_USE_STEPPER
-    DriveCommand cmd {};
-    cmd.enable = true;
-    cmd.velocity = 0;
-    cmd.turn = 0;
-    stepperDrive.update(cmd);
-    #endif
-}
+
 
 
 // -----------------------------------------------------------------------------
@@ -2264,11 +2221,9 @@ static float g_intent_turn = 0.0f;
 
 static inline void recordDriveIntent(float vL, float vR)
 {
-    // Intent space (not physical truth):
-    //   fwd  = average of wheel commands
-    //   turn = differential between wheels
-    g_intent_fwd  = 0.5f * (vL + vR);
-    g_intent_turn = 0.5f * (vL - vR);
+    // ODrive right-axis sign is inverted in odriveOnCanFrame.
+    g_intent_fwd  = 0.5f * (vL - vR);
+    g_intent_turn = 0.5f * (vL + vR);
 }
 
 // -----------------------------------------------------------------------------
@@ -2314,13 +2269,15 @@ static inline void driveSetVelocity(float vL, float vR)
 
 static inline void driveStop()
 {
+    g_cmd_vL = g_cmd_vR = 0;
+    recordDriveIntent(0, 0);
 #if ROBOT_USE_STEPPER
     DriveCommand cmd {};
     cmd.enable = false;          // fully disable steppers
     cmd.emergency_stop = false;
     stepperDrive.update(cmd);
 #else
-    // ODrive: zero velocity AND allow idle (no holding torque)
+    // Zero velocity request only. This does not disable torque.
     odriveSetVelocity(mcp, 0.0f, 0.0f);
 #endif
 }
@@ -2330,7 +2287,7 @@ static inline void driveStop()
 static inline void driveTick()
 {
 #if ROBOT_USE_STEPPER
-    stepperDrive.tick();
+    stepperDrive.tick(millis());
     //updateVbat();
 #else
     odriveTask(mcp);
@@ -2409,10 +2366,6 @@ static void oneshot_requestVbatOnce()
     // No-op for now; ODrive already streams VBAT
 }
 
-static void oneshot_clearTiltLatch()
-{
-    clearTiltFault();
-}
 
 // ============================================================
 // v0.3 Navigation + Relocalization Stubs
@@ -2503,30 +2456,11 @@ static bool applyCollisionGovernor(const MissionStep &step, uint32_t now,
         (tof_front_last_ms != 0) &&
         ((now - tof_front_last_ms) <= TOF_FRONT_STALE_MS);
 
-    // Unknown sensor state → do NOT invent collisions
-    if (!tofFresh)
-        return true;
-
-    const uint16_t d = tof_front_mm;
-
-    // ----------------------------------------------------------
-    // Sanity filtering (INVALID ≠ COLLISION)
-    // ----------------------------------------------------------
-    if (d == 0 ||
-        d <= TOF_FRONT_MIN_VALID ||
-        d >= TOF_FRONT_MAX_VALID)
-    {
-    #if DBG_MISC
-        Serial.printf(
-            "[COLL GOV] IGNORE invalid ToF d=%u (min=%u max=%u)\n",
-            d,
-            TOF_FRONT_MIN_VALID,
-            TOF_FRONT_MAX_VALID
-        );
-    #endif
-        return true;
+    if (!tofFresh || !rangeReady(now)) {
+        missionAbort(ABORT_SENSOR_LOSS);
+        return false;
     }
-
+    const uint16_t d = tof_front_mm;
     // ----------------------------------------------------------
     // Collision mode handling
     // ----------------------------------------------------------
@@ -2545,8 +2479,8 @@ static bool applyCollisionGovernor(const MissionStep &step, uint32_t now,
             #if DBG_MISC
                 Serial.printf("[COLL GOV] HARD STOP d=%u\n", d);
             #endif
-                sendMissionStepEnd(g_mission.index, StepEndReason::COLLISION);
-                requestMissionAbort(ABORT_COLLISION);
+
+                missionAbort(ABORT_COLLISION);
                 return false;
             }
 
@@ -2628,8 +2562,8 @@ static bool applyCollisionGovernor(const MissionStep &step, uint32_t now,
             #if DBG_MISC
                 Serial.printf("[COLL GOV] STOP+AVOID d=%u\n", d);
             #endif
-                sendMissionStepEnd(g_mission.index, StepEndReason::COLLISION);
-                requestMissionAbort(ABORT_COLLISION);
+
+                missionAbort(ABORT_COLLISION);
                 return false;
             }
             break;
@@ -2754,7 +2688,7 @@ static bool sentinelAllowedForMission(const MissionStep& step)
 
 
 
-void onAuthorityTransition(MotionAuthority from, MotionAuthority to)
+static void onAuthorityTransition(MotionAuthority from, MotionAuthority to)
 {
     if (to == MotionAuthority::SENTINEL)
     {
@@ -2880,44 +2814,11 @@ SentinelResult sentinel_tick()
                     g_sent_block_start_ms = 0;
                 }
 
-                // ----------------------------------------------
-                // Escape behavior (PURE WHEEL-SPACE)
-                // ----------------------------------------------
-                if (intentActive)
-                {
-                    constexpr float SENT_BASE = -0.6f;  // reverse
-                    constexpr float SENT_BIAS =  0.15f; // max steering bias
-
-                    float vL = SENT_BASE;
-                    float vR = SENT_BASE;
-
-                    // ------------------------------
-                    // SIDE bias (150mm, ramped)
-                    // ------------------------------
-                    auto sideBias = [&](bool valid, float mm) -> float {
-                        if (!valid || mm <= 0.0f || mm > TOF_SIDE_BIAS_MM)
-                            return 0.0f;
-
-                        float k =
-                            (TOF_SIDE_BIAS_MM - mm) /
-                            (float)TOF_SIDE_BIAS_MM;   // 0..1
-
-                        return SENT_BIAS * constrain(k, 0.0f, 1.0f);
-                    };
-
-                    float biasR = sideBias(right_fresh, tof_right_mm);
-                    float biasL = sideBias(left_fresh,  tof_left_mm);
-
-                    // Bias AWAY from obstacle
-                    vL += biasR;
-                    vR -= biasR;
-
-                    vL -= biasL;
-                    vR += biasL;
-
-                    intent_vL = vL;
-                    intent_vR = vR;
-                }
+                // Sentinel may reduce an existing request, never originate escape motion.
+                const float scale = hard ? 0.0f :
+                    float(d - TOF_HARD_STOP_MM) / (TOF_SOFT_ZONE_MM - TOF_HARD_STOP_MM);
+                intent_vL = g_intent_mission.vL * scale;
+                intent_vR = g_intent_mission.vR * scale;
             }
         }
     }
@@ -2976,57 +2877,13 @@ SentinelResult sentinel_tick()
 // -----------------------------------------------------------------------------
 static void missionTick()
 {
-    // ---------------------------------------------------------
-    // Safety modes
-    // ---------------------------------------------------------
-    if (robotModeIs(RobotMode::ESTOP)) {
-        missionSetIntent(0.0f, 0.0f);
-        return;
-    }
-
     if (!g_mission.active) return;
-    if (!robotModeIs(RobotMode::AUTO)) return;
-
-    // ---------------------------------------------------------
-    // Immediate abort on system-level faults
-    // ---------------------------------------------------------
-    if (robotIsFaulted()) {
-        if (DBG_MISC) Serial.println(F("[MISSION] fault → abort"));
-        sendMissionStepEnd(g_mission.index, StepEndReason::FAULT);
-        missionAbort(ABORT_CAN_FAULT);
+    if (!robotModeIs(RobotMode::AUTO) || !motionReady(millis())) {
+        missionAbort(bumperTriggered || (tof_front_valid && tof_front_mm <= TOF_HARD_STOP_MM)
+                     ? ABORT_COLLISION : tiltFaultLatch ? ABORT_IMU_FAULT : ABORT_SENSOR_LOSS);
         return;
     }
-
-    if (g_mission.finalizing)
-    {
-        // End current step if one was active
-        sendMissionStepEnd(
-            g_mission.index,
-            StepEndReason::FAULT
-        );
-
-        // Emit final mission summary (ALWAYS)
-        sendMissionSummary(g_mission.finalReason);
-
-        // Optional: richer terminal event (recommended)
-        sendMissionFault(g_mission.finalReason);
-
-        // Tear down mission
-        g_mission.active     = false;
-        g_mission.finalizing = false;
-        g_mission.steps      = nullptr;
-
-        driveStop();
-        robotSetMode(RobotMode::STBY);
-
-        if (DBG_MISC)
-        {
-            Serial.print(F("[MISSION] finalized reason="));
-            Serial.println(abortReasonToStr(g_mission.finalReason));
-        }
-
-        return;
-    }
+    missionSetIntent(0, 0);
 
     // ---------------------------------------------------------
     // Step metadata
@@ -3077,22 +2934,17 @@ static void missionTick()
     // ---------------------------------------------------------
     updateOdrivePollingForAction(step.action);
 
-    // ---------------------------------------------------------
-    // BUMPER CONTACT POLICY
-    // ---------------------------------------------------------
-    if (bumperTriggered)
-    {
-        if (!step.allowContact)
-        {
-            missionSetIntent(0.0f, 0.0f);
-            if (DBG_MISC) Serial.println(F("[MISSION] bumper → ABORT"));
-            sendMissionStepEnd(g_mission.index, StepEndReason::COLLISION);
-            requestMissionAbort(ABORT_COLLISION);
-            return;
-        }
-        else if (DBG_MISC) {
-            Serial.println(F("[MISSION] bumper allowed (ignored)"));
-        }
+    const bool turn = step.action == MissionAction::ACT_TURN_RELATIVE ||
+                      step.action == MissionAction::ACT_TURN_TO_HEADING;
+    const bool travel = step.action == MissionAction::ACT_DRIVE_DIST ||
+                        step.action == MissionAction::ACT_WALL_FOLLOW;
+    if ((turn || travel) && (!headingAt || now - headingAt > IMU_TIMEOUT_MS)) {
+        missionAbort(ABORT_SENSOR_LOSS);
+        return;
+    }
+    if ((turn || travel) && elapsed >= (step.durationMs ? step.durationMs : (turn ? 15000u : 60000u))) {
+        missionAbort(ABORT_TIMEOUT);
+        return;
     }
 
     // ---------------------------------------------------------
@@ -3107,7 +2959,7 @@ static void missionTick()
 
             case StallPolicy::STALL_ABORT:
                 Serial.println(F("[MISSION] Stall → ABORT"));
-                sendMissionStepEnd(g_mission.index, StepEndReason::STALL);
+
                 missionAbort(ABORT_STALL);
                 return;
 
@@ -3117,7 +2969,7 @@ static void missionTick()
                     uint8_t b = 1;
                     muppet_can_send(mcp, CAN_STALL_AVOIDANCE_EVENT, &b, 1);
                 }
-                sendMissionStepEnd(g_mission.index, StepEndReason::STALL);
+
                 missionAbort(ABORT_STALL);
                 return;
         }
@@ -3151,7 +3003,7 @@ static void missionTick()
         case MissionAction::ACT_WAIT_MS:
         {
             missionSetIntent(0.0f, 0.0f);
-            if (elapsed >= (uint32_t)step.param)
+            if (!firstTick && elapsed >= (step.durationMs ? step.durationMs : (uint32_t)step.param))
                 completeMissionStep(now, StepEndReason::COMPLETED);
             break;
         }
@@ -3159,87 +3011,94 @@ static void missionTick()
         // ---------------------------------------------------------
         case MissionAction::ACT_ONESHOT:
         {
-            if (firstTick)
-                missionDoOneShot((uint8_t)step.param);
-
+            if (firstTick) {
+                if (!missionDoOneShot((uint8_t)step.param)) missionAbort(ABORT_UNKNOWN);
+                return;
+            }
             completeMissionStep(now, StepEndReason::COMPLETED);
             break;
         }
 
-        // ---------------------------------------------------------
-case MissionAction::ACT_DRIVE_DIST:
-{
-    const float rev_to_m = ROBOT.mm_per_turn / 1000.0f;
+                // ---------------------------------------------------------
+        case MissionAction::ACT_DRIVE_DIST:
+        {
+            const float rev_to_m = ROBOT.mm_per_turn / 1000.0f;
 
-    if (firstTick)
-    {
-        mission_start_rev  = 0.5f * (encoderPos_L + encoderPos_R);
-        mission_target_rev = mission_start_rev + (step.param / rev_to_m);
-    }
+            if (firstTick)
+            {
+                mission_start_rev  = 0.5f * (encoderPos_L + encoderPos_R);
+                mission_target_rev = mission_start_rev + (step.param / rev_to_m);
+            }
 
-    float currentRev  = 0.5f * (encoderPos_L + encoderPos_R);
-    float remaining_m = (mission_target_rev - currentRev) * rev_to_m;
+            float currentRev  = 0.5f * (encoderPos_L + encoderPos_R);
+            float remaining_m = (mission_target_rev - currentRev) * rev_to_m;
 
-    if (fabsf(remaining_m) < 0.02f)
-    {
-        missionSetIntent(0.0f, 0.0f);
-        completeMissionStep(now, StepEndReason::COMPLETED);
-        break;
-    }
+            if (fabsf(remaining_m) < 0.02f)
+            {
+                missionSetIntent(0.0f, 0.0f);
+                if (!firstTick) completeMissionStep(now, StepEndReason::COMPLETED);
+                break;
+            }
 
-    // -----------------------------------------------------
-    // Speed selection
-    // param2 = optional speed scale (0.0 → default = 1.0)
-    // -----------------------------------------------------
-    float speedScale =
-        (step.param2 > 0.01f) ? step.param2 : 1.0f;
+            // -----------------------------------------------------
+            // Speed selection
+            // param2 = optional speed scale (0.0 → default = 1.0)
+            // -----------------------------------------------------
+            float speedScale =
+                (step.param2 > 0.01f) ? step.param2 : 1.0f;
 
-    // Safety clamp (prevents accidental insanity)
-    speedScale = constrain(speedScale, 0.1f, 2.0f);
+            if (remaining_m * step.param < 0) {
+                missionAbort(ABORT_OVERSHOOT);
+                return;
+            }
+            speedScale = constrain(speedScale, 0.1f, 1.0f);
+            float vCmd = copysignf(ROBOT.max_speed_rev * speedScale, remaining_m);
 
-#if ROBOT_USE_STEPPER
-    // Steppers need explicit direction
-    float sdir = (remaining_m >= 0.0f) ? 1.0f : -1.0f;
-    float vCmd = sdir * ROBOT.max_speed_rev * speedScale;
-#else
-    float vCmd = ROBOT.max_speed_rev * speedScale;
-#endif
+            // -----------------------------------------------------
+            // Heading correction (unchanged)
+            // -----------------------------------------------------
+            float steer = 0.0f;
+            if (b_headingCorrection)
+            {
+                float err = mission_target_heading - imu_heading_deg;
+                if (err > 180.0f)  err -= 360.0f;
+                if (err < -180.0f) err += 360.0f;
+                steer = constrain(ROBOT.heading_kp * err, -0.25f, 0.25f);
+            }
 
-    // -----------------------------------------------------
-    // Heading correction (unchanged)
-    // -----------------------------------------------------
-    float steer = 0.0f;
-    if (b_headingCorrection)
-    {
-        float err = mission_target_heading - imu_heading_deg;
-        if (err > 180.0f)  err -= 360.0f;
-        if (err < -180.0f) err += 360.0f;
-        steer = constrain(ROBOT.heading_kp * err, -0.25f, 0.25f);
-    }
+            float vL = vCmd + steer;
+            float vR = -(vCmd - steer);
 
-    float vL = vCmd + steer;
-    float vR = -(vCmd - steer);
+            if (!applyCollisionGovernor(step, now, vL, vR))
+                return;
 
-    if (!applyCollisionGovernor(step, now, vL, vR))
-        return;
-
-    missionSetIntent(vL, vR);
-    break;
-}
+            missionSetIntent(vL, vR);
+            break;
+        }
 
         // ---------------------------------------------------------
+        case MissionAction::ACT_TURN_RELATIVE:
         case MissionAction::ACT_TURN_TO_HEADING:
         {
-            if (firstTick)
-                mission_target_heading = fmodf(step.param + 360.0f, 360.0f);
-
-            float err = mission_target_heading - imu_heading_deg;
-            if (err > 180.0f) err -= 360.0f;
-            if (err < -180.0f) err += 360.0f;
+            const bool relative = step.action == MissionAction::ACT_TURN_RELATIVE;
+            static float previousHeading, remainingTurn;
+            if (firstTick) {
+                previousHeading = imu_heading_deg;
+                remainingTurn = step.param;
+                const float base = relative ? imu_heading_deg : 0;
+                mission_target_heading = fmodf(base + step.param + 360.0f, 360.0f);
+            }
+            float err = remainderf(mission_target_heading - imu_heading_deg, 360.0f);
+            if (relative) {
+                // Preserve the requested sign across north and at the 180-degree tie.
+                remainingTurn -= remainderf(imu_heading_deg - previousHeading, 360.0f);
+                previousHeading = imu_heading_deg;
+                err = remainingTurn;
+            }
 
             if (fabsf(err) < 2.0f) {
                 missionSetIntent(0.0f, 0.0f);
-                completeMissionStep(now, StepEndReason::COMPLETED);
+                if (!firstTick) completeMissionStep(now, StepEndReason::COMPLETED);
                 break;
             }
 
@@ -3339,7 +3198,7 @@ case MissionAction::ACT_DRIVE_DIST:
                 g_wall_follow_confidence = 0.0f;
 
                 missionSetIntent(0.0f, 0.0f);
-                sendMissionStepEnd(g_mission.index, StepEndReason::STALL);
+
                 missionAbort(ABORT_HEADING_SANITY);
                 return;
             }
@@ -3349,6 +3208,11 @@ case MissionAction::ACT_DRIVE_DIST:
             // -----------------------------------------------------
             const float wall_mm = followRight ? ir_right_mm    : ir_left_mm;
             const bool  wall_ok = followRight ? ir_right_valid : ir_left_valid;
+            const uint32_t sample = followRight ? ir_right_last_ms : ir_left_last_ms;
+            if (!wall_ok || now - sample > IR_TIMEOUT_MS || wall_mm <= 0 || wall_mm >= 65535) {
+                missionAbort(ABORT_SENSOR_LOSS);
+                return;
+            }
 
             const bool wall_too_close = wall_mm < MIN_WALL_MM;
             const bool wall_too_far   = wall_mm > MAX_WALL_MM;
@@ -3356,30 +3220,7 @@ case MissionAction::ACT_DRIVE_DIST:
             // -----------------------------------------------------
             // Wall validity & end detection (FIXED LOGIC)
             // -----------------------------------------------------
-            if (!wall_ok)
-            {
-                // Sensor invalid (freshness / timeout)
-                wallInvalidCount++;
-                wallValidCount  = 0;
-                wallTooFarCount = 0;
-                fail_invalid++;
-
-                if (wallInvalidCount >= WALL_INVALID_ABORT_COUNT)
-                {
-                    g_wall_follow_active     = false;
-                    g_wall_follow_confidence = 0.0f;
-
-                    missionSetIntent(0.0f, 0.0f);
-                    sendMissionStepEnd(g_mission.index, StepEndReason::STALL);
-                    missionAbort(ABORT_SENSOR_LOSS);
-                    return;
-                }
-
-                // Transient loss → creep forward
-                missionSetIntent(0.15f, 0.15f);
-                break;
-            }
-            else if (wall_too_far)
+            if (wall_too_far)
             {
                 wallTooFarCount++;
                 wallInvalidCount = 0;
@@ -3397,14 +3238,14 @@ case MissionAction::ACT_DRIVE_DIST:
                         completeMissionStep(now, StepEndReason::COMPLETED);
                     else
                     {
-                        sendMissionStepEnd(g_mission.index, StepEndReason::STALL);
+
                         missionAbort(ABORT_TARGET_LOSS);
                     }
                     return;
                 }
 
                 // Confirming wall end → creep forward
-                missionSetIntent(0.15f, 0.15f);
+                missionSetIntent(0, 0);
                 break;
             }
             else if (wall_too_close)
@@ -3414,7 +3255,7 @@ case MissionAction::ACT_DRIVE_DIST:
                 wallTooFarCount = 0;
                 fail_tooClose++;
 
-                missionSetIntent(0.15f, 0.15f);
+                missionSetIntent(0, 0);
                 break;
             }
             else
@@ -3463,7 +3304,7 @@ case MissionAction::ACT_DRIVE_DIST:
             if (!applyCollisionGovernor(step, now, vL, vR))
                 return;
 
-            missionSetIntent(vL, vR);
+            missionSetIntent(vL, -vR);
 
             // -----------------------------------------------------
             // Wall-follow confidence (semantic)
@@ -3526,21 +3367,20 @@ case MissionAction::ACT_DRIVE_DIST:
         // ---------------------------------------------------------
         case MissionAction::ACT_BUZZER:
         {
-            uint8_t v = (uint8_t)step.param;
-            muppet_can_send(mcp, CAN_BUZZER_COMMAND, &v, 1);
-            completeMissionStep(now, StepEndReason::COMPLETED);
+            if (firstTick) {
+                uint8_t v = (uint8_t)step.param;
+                muppet_can_send(mcp, CAN_BUZZER_COMMAND, &v, 1);
+            } else completeMissionStep(now, StepEndReason::COMPLETED);
             break;
         }
 
         // ---------------------------------------------------------
         case MissionAction::ACT_END:
-        default:
-        {
-            missionSetIntent(0.0f, 0.0f);
-            sendMissionStepEnd(g_mission.index, StepEndReason::COMPLETED);
-            missionAbort(ABORT_END_OF_MISSION);
+            if (!firstTick) missionAbort(ABORT_END_OF_MISSION);
             break;
-        }
+        default:
+            missionAbort(ABORT_UNKNOWN);
+            break;
     }
 }
 
@@ -3600,40 +3440,31 @@ static void sendMissionFault(MissionAbortReason reason) {
 // Mission abort + logging
 static void missionAbort(MissionAbortReason reason)
 {
-   sendMissionSummary(reason);
-    // 1. Disable mission state
-    g_mission.active = false;
-    g_mission.steps  = nullptr;
-    g_mission.index  = 0;
-
-    // 2. Reset stall tracking
-    g_stall_start_ms = 0;
-    g_stall_latched  = false;
-    g_stall_reported = false;
-
-    enc_wd_armed_after_motion = false;
-
-    // 3. Stop motors
     driveStop();
-
-    // 4. Clear mission identity
-    currentMission     = MISSION_NONE;
-    currentMissionName = missionNames[MISSION_NONE];
-
-    // 5. Set robot to standby
-    robotSetMode(RobotMode::STBY);
-
-    // 6. Send CAN fault message
-    sendMissionFault(reason);
-
-    // 7. Debug logs
-    if (DBG_MISC) {
-        Serial.print(F("[MISSION] abort → reason="));
-        Serial.println(abortReasonToStr(reason));
-        Serial.println(F("[MISSION] abort → STBY"));
+    missionSetIntent(0, 0);
+    sentinelActive = mission_allows_sentinel = false;
+    g_wall_follow_active = false;
+    const bool success = reason == ABORT_END_OF_MISSION;
+    if (g_stepRT.started && !g_stepRT.completed) {
+        StepEndReason end = success ? StepEndReason::COMPLETED :
+            reason == ABORT_COLLISION ? StepEndReason::COLLISION :
+            reason == ABORT_STALL ? StepEndReason::STALL :
+            reason == ABORT_TIMEOUT ? StepEndReason::TIMEOUT :
+            reason == ABORT_SUPERVISOR ? StepEndReason::USER_ABORT : StepEndReason::FAULT;
+        sendMissionStepEnd(g_mission.index, end);
     }
-    
-
+    sendMissionSummary(reason);
+    const uint8_t id = (uint8_t)currentMission;
+    g_stepRT = {};
+    g_mission = {};
+    g_stall_start_ms = 0;
+    g_stall_latched = g_stall_reported = g_odrive_stalled = false;
+    enc_wd_armed_after_motion = false;
+    currentMission = g_selectedMission = MISSION_NONE;
+    currentMissionName = missionNames[MISSION_NONE];
+    if (!robotIsFaulted()) robotSetMode(RobotMode::STBY);
+    if (success) muppet_can_send(mcp, CAN_MISSION_COMPLETE, &id, 1);
+    else sendMissionFault(reason);
 }
 
 // Legacy fallback
@@ -3776,42 +3607,9 @@ void odomUpdate40Hz()
         return;
     lastOdomUpdateMs = now;
 
-    // ----------------------------------------------------------
-    // Encoder watchdog (AUTO mode only)
-    // ----------------------------------------------------------
+    // The motion gate checks both axes before commands, including the first one.
     {
         uint32_t now_ms = millis();
-
-        bool wd_armed =
-            (enc1_valid && enc2_valid && enc_wd_armed_after_motion);
-
-        uint32_t age1 = (enc1_last_ms == 0) ? 0xFFFFFFFF : (now_ms - enc1_last_ms);
-        uint32_t age2 = (enc2_last_ms == 0) ? 0xFFFFFFFF : (now_ms - enc2_last_ms);
-
-        bool enc1_ok = (age1 < ENC_WD_TIMEOUT_MS);
-        bool enc2_ok = (age2 < ENC_WD_TIMEOUT_MS);
-
-        if (robotModeIs(RobotMode::AUTO) && wd_armed)
-        {
-            if (!enc1_ok || !enc2_ok)
-            {
-                if (DBG_MISC || DBG_ENCODERS) {
-                    Serial.println(F("[ENC-WD] Encoder feed FAILED"));
-                    Serial.print(F("  age1=")); Serial.print(age1);
-                    Serial.print(F(" ms  age2=")); Serial.print(age2);
-                    Serial.println(F(" ms"));
-                }
-
-                uint8_t code =
-                    (!enc1_ok && !enc2_ok) ? 3 :
-                    (!enc1_ok)            ? 1 :
-                                             2;
-
-                muppet_can_send(mcp, CAN_ENCODER_FAULT, &code, 1);
-                missionAbort(ABORT_CAN_FAULT);
-                return;
-            }
-        }
 
         if (DBG_ENCODERS)
         {
@@ -3867,8 +3665,8 @@ void odomUpdate40Hz()
     else
     {
         bool commanded =
-            (fabsf(cmdL) > STALL_CMD_THRESHOLD) ||
-            (fabsf(cmdR) > STALL_CMD_THRESHOLD);
+            (fabsf(g_cmd_vL) > STALL_CMD_THRESHOLD) ||
+            (fabsf(g_cmd_vR) > STALL_CMD_THRESHOLD);
 
         bool moving =
             (fabsf(odom_Lvel_mps) > STALL_VEL_THRESHOLD_MPS) ||
@@ -3934,7 +3732,7 @@ void odomUpdate40Hz()
     // ----------------------------------------------------------
     {
         bool commandedMotion =
-            (fabsf(cmdL) > 0.01f) || (fabsf(cmdR) > 0.01f);
+            (fabsf(g_cmd_vL) > 0.01f) || (fabsf(g_cmd_vR) > 0.01f);
 
         if (commandedMotion)
         {
@@ -4258,8 +4056,7 @@ static void updateSafety()
     // ----------------------------------------------------------
     // BOOT / STANDBY SAFETY SUPPRESSION (Node-1 real primitives)
     // ----------------------------------------------------------
-    if (robotModeIs(RobotMode::STBY) ||
-        robotModeIs(RobotMode::FAULT))
+    if (robotModeIs(RobotMode::STBY) || robotIsFaulted())
     {
         // Do not assert safety while idle or already faulted
         if (!tiltFaultLatch)
@@ -4271,18 +4068,25 @@ static void updateSafety()
     // ----------------------------------------------------------
     // IMU freshness gate
     // ----------------------------------------------------------
-    const bool imu_ok =
-        imu_fresh &&
-        imu_last_ms &&
-        ((unow - imu_last_ms) <= IMU_TIMEOUT_MS);
-
-    // If IMU is not fresh, do NOT evaluate tilt
-    if (!imu_ok)
-    {
-        if (!tiltFaultLatch)
-            safetyState = SAFE_NORMAL;
+    if (!imu_fresh || unow - imu_last_ms > IMU_TIMEOUT_MS) {
+        driveStop();
+        robotSetMode(RobotMode::FAULT);
+        if (g_mission.active) missionAbort(ABORT_SENSOR_LOSS);
         return;
     }
+#if ROBOT_USE_ODRIVE
+    if (!feedbackReady(unow)) {
+        driveStop();
+        robotSetMode(RobotMode::FAULT);
+        uint8_t mask = (!enc1_valid || unow - enc1_last_ms >= ENC_WD_TIMEOUT_MS ||
+                        !isfinite(encoderPos_L) || !isfinite(encoderVel_L)) ? 1 : 0;
+        if (!enc2_valid || unow - enc2_last_ms >= ENC_WD_TIMEOUT_MS ||
+            !isfinite(encoderPos_R) || !isfinite(encoderVel_R)) mask |= 2;
+        muppet_can_send(mcp, CAN_ENCODER_FAULT, &mask, 1);
+        if (g_mission.active) missionAbort(ABORT_CAN_FAULT);
+        return;
+    }
+#endif
 
     // ----------------------------------------------------------
     // Compute absolute tilt magnitudes (IMU IS FRESH HERE)
@@ -4497,48 +4301,38 @@ static void publish_2Hz_pose()
 // -----------------------------------------------------------------------------
 // RC arming handler (button-based)
 // -----------------------------------------------------------------------------
-static void rcHandleArming()
+static void disarmRC()
 {
-    static bool prevA = false;
-    static bool prevB = false;
-
-    bool a = gp.btnA;
-    bool b = gp.btnB;
-
-    // Arm on A rising edge
-    if (a && !prevA &&
-        g_rcArmState == RcArmState::CONNECTED_UNARMED)
-    {
-        g_rcArmState = RcArmState::ARMED;
-        rcResetIntent();
-        rcResetAccelState();
-
-        if (DBG_RC) {
-            Serial.print(F("[RC] ARMED @ "));
-            Serial.print(millis());
-            Serial.println(F(" ms"));
-        }
+    g_rcArmState = RcArmState::DISCONNECTED;
+    neutralReleased = axesReceived = false;
+    gp = {};
+    rcResetIntent();
+    if (robotModeIs(RobotMode::RC)) {
+        driveStop();
+        robotSetMode(RobotMode::STBY);
     }
-
-    // Optional: Disarm on B rising edge
-    if (b && !prevB &&
-        g_rcArmState == RcArmState::ARMED)
-    {
-        g_rcArmState = RcArmState::CONNECTED_UNARMED;
-        rcResetIntent();
-        rcResetAccelState();
-
-        if (DBG_RC)
-            Serial.println(F("[RC] DISARMED"));
-    }
-
-    prevA = a;
-    prevB = b;
 }
 
-
-// -----------------------------------------------------------------------------
-// RC reset helpers
+static void rcHandleArming()
+{
+    const uint32_t now = millis();
+    if (!ENABLE_RC) return;
+    if (robotIsFaulted() || gp.btnB || (gp.connected && now - gp.lastRxMs > RC_FRESH_MS) ||
+        (axesReceived && now - g_last_rc_ms > RC_FRESH_MS) || !motionReady(now)) {
+        disarmRC();
+        return;
+    }
+    if (!gp.connected || !axesReceived || !robotModeIs(RobotMode::STBY)) return;
+    const bool neutral = abs(gp.x) <= 4 && abs(gp.y) <= 4;
+    if (!gp.btnA) neutralReleased = neutral;
+    else if (neutralReleased && neutral) {
+        neutralReleased = false;
+        g_selectedMission = MISSION_NONE;
+        rcResetIntent();
+        g_rcArmState = RcArmState::ARMED;
+        robotSetMode(RobotMode::RC);
+    } else neutralReleased = false;
+}
 // -----------------------------------------------------------------------------
 static void rcResetIntent()
 {
@@ -4623,7 +4417,7 @@ static void rc_drive_update()
     // ----------------------------------------------------------
     // Raw joystick input
     // ----------------------------------------------------------
-    const float rawFwd  = -(gp.y / 128.0f);
+    const float rawFwd  = (gp.y / 128.0f);
     const float rawTurn =  (gp.x / 128.0f);
 
     // ----------------------------------------------------------
@@ -4683,7 +4477,7 @@ static void rc_drive_update()
     // Publish RC motion intent (semantic only)
     // ----------------------------------------------------------
     g_intent_rc.vL    = cmdL;
-    g_intent_rc.vR    = cmdR;
+    g_intent_rc.vR    = -cmdR;
     g_intent_rc.ts_ms = now;
 
     // ----------------------------------------------------------
@@ -4746,7 +4540,23 @@ static void filteredCanPrint(uint16_t id, const uint8_t *data, uint8_t len) {
 static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
 {
     const uint32_t now = millis();
-
+    if (id == CAN_ESTOP_COMMAND) {
+        faultBeforeStop |= robotModeIs(RobotMode::FAULT);
+        robotSetMode(RobotMode::ESTOP);
+        driveStop();
+        disarmRC();
+        g_selectedMission = MISSION_NONE;
+        if (g_mission.active) missionAbort(ABORT_ESTOP);
+        return;
+    }
+    if (id == CAN_ESTOP_CLEAR) {
+        if ((len == 0 || (len == 1 && data[0] == 1)) && robotModeIs(RobotMode::ESTOP)
+            && !bumperTriggered && tiltReady(now)) {
+            robotSetMode((tiltFaultLatch || faultBeforeStop) ? RobotMode::FAULT : RobotMode::STBY);
+            faultBeforeStop = false;
+        }
+        return;
+    }
     if (DBG_CAN)
         filteredCanPrint(id, data, len);
 
@@ -4757,9 +4567,9 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     updateVbat();
 
     // ----------------------------------------------------------
-    // Peer heartbeat (Node2, Node3, etc.)
+    // Node 2 heartbeat only. Other traffic cannot renew this link.
     // ----------------------------------------------------------
-    if ((id >= 0x400 && id <= 0x40F) || id == CAN_NODE2_HEARTBEAT)
+    if (id == CAN_NODE2_HEARTBEAT && len == 1 && data[0] == 0x7F)
     {
         peer_last_ms = now;
     }
@@ -4767,18 +4577,26 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // ----------------------------------------------------------
     // System reset (clear latched faults)
     // ----------------------------------------------------------
-    if (id == CAN_SYSTEM_RESET && len >= 1 && data[0] == 0x01)
+    if (id == CAN_SYSTEM_RESET && len == 1 && data[0] == 0x01)
     {
-        clearTiltFault();
+        if (robotModeIs(RobotMode::FAULT) && !bumperTriggered && tiltReady(now) &&
+            fabsf(imu_roll_deg) < TILT_WARN_DEG && fabsf(imu_pitch_deg) < TILT_WARN_DEG &&
+            feedbackReady(now) && rangeReady(now)) {
+            clearTiltFault();
+            robotSetMode(RobotMode::STBY);
+        }
         return;
     }
 
     // ----------------------------------------------------------
     // IMU Heading (degrees, normalized 0–360)
     // ----------------------------------------------------------
-    if (id == CAN_IMU_HEADING && len >= 4)
+    if (id == CAN_IMU_HEADING && len == 4)
     {
-        imu_heading_deg = le_to_f32(data);
+        const float heading = le_to_f32(data);
+        if (!isfinite(heading) || fabsf(heading) > 360) { headingAt = 0; return; }
+        imu_heading_deg = heading;
+        headingAt = now;
 
         if (imu_heading_deg < 0.0f)
             imu_heading_deg += 360.0f;
@@ -4819,22 +4637,20 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // ----------------------------------------------------------
     // Front ToF (Node2)
     // ----------------------------------------------------------
-    if (id == CAN_TOF_FRONT && len >= 2) {
+    if (id == CAN_TOF_FRONT && len == 2) {
         tof_front_mm      = data[0] | (data[1] << 8);
         tof_front_last_ms = now;
         tof_front_valid   = true;
         return;
     }
 
-    if (id == CAN_TOF_FRONT) {
-      Serial.println("[RX] FRONT TOF RECEIVED");
-    }
+
 
 
     // ----------------------------------------------------------
     // IR Left (Node2)
     // ----------------------------------------------------------
-    if (id == CAN_TOF_LEFT && len >= 2)
+    if (id == CAN_TOF_LEFT && len == 2)
     {
         ir_left_mm      = (float)(data[0] | (data[1] << 8));
         ir_left_valid   = true;
@@ -4845,7 +4661,7 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // ----------------------------------------------------------
     // IR Right (Node2)
     // ----------------------------------------------------------
-    if (id == CAN_TOF_RIGHT && len >= 2)
+    if (id == CAN_TOF_RIGHT && len == 2)
     {
         ir_right_mm      = (float)(data[0] | (data[1] << 8));
         ir_right_valid   = true;
@@ -4856,10 +4672,11 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // ----------------------------------------------------------
     // IMU Tilt (roll/pitch)
     // ----------------------------------------------------------
-    if (id == CAN_IMU_TILT && len >= 4)
+    if (id == CAN_IMU_TILT && len == 4)
     {
         int16_t r10 = data[0] | (data[1] << 8);
         int16_t p10 = data[2] | (data[3] << 8);
+        if (abs((int)r10) > 1800 || abs((int)p10) > 1800) { imu_fresh = false; return; }
 
         imu_roll_deg  = r10 * 0.1f;
         imu_pitch_deg = -p10 * 0.1f;
@@ -4876,57 +4693,31 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // ----------------------------------------------------------
     // RC presence / authority
     // ----------------------------------------------------------
-    if (id == CAN_RC_DIAG && len == 8)
-    {
-        gp.connected = (data[6] == 1);
-        gp.lastRxMs  = now;
-
-        if (gp.connected)
-            markRcFresh();
-
+    if (id == CAN_RC_PACKET && ENABLE_RC) {
+        if (len != 8 || data[4] != 1) { disarmRC(); return; }
+        const int x = int16_t((data[0] << 8) | data[1]);
+        const int y = int16_t((data[2] << 8) | data[3]);
+        if (abs(x) > 1000 || abs(y) > 1000) { disarmRC(); return; }
+        if (abs(x) > 32 || abs(y) > 32) neutralReleased = false;
+        gp.x = x * 127 / 1000;
+        gp.y = y * 127 / 1000;
+        axesReceived = true;
+        markRcFresh();
         return;
     }
-
-    // ----------------------------------------------------------
-    // Emergency stop
-    // ----------------------------------------------------------
-    if (id == CAN_ESTOP_COMMAND)
-    {
-        driveStop();
-        robotSetMode(RobotMode::ESTOP);
-
-        if (g_mission.active)
-        {
-            if (DBG_MQTT_CMD)
-                Serial.println(F("[MISSION] Abort due to ESTOP"));
-
-            missionAbort(ABORT_ESTOP);
-        }
-
-        ledFlashTx();
+    if (id == CAN_RC_DIAG && ENABLE_RC) {
+        if (len != 8 || data[6] != 1 || (data[0] & 2)) { disarmRC(); return; }
+        gp.connected = true;
+        gp.btnA = data[0] & 1;
+        gp.lastRxMs = now;
         return;
     }
-
-    // ----------------------------------------------------------
-    // Emergency stop clear
-    // ----------------------------------------------------------
-    if (id == CAN_ESTOP_CLEAR)
-    {
-        if (robotModeIs(RobotMode::ESTOP))
-        {
-            robotSetMode(RobotMode::STBY);
-
-            if (DBG_MQTT_CMD)
-                Serial.println(F("[E-STOP] Cleared → STBY"));
-        }
-        return;
-    }
-
     // ----------------------------------------------------------
     // Mission abort (Supervisor / Pi)
     // ----------------------------------------------------------
     if (id == CAN_ABORT_MISSION)
     {
+        g_selectedMission = MISSION_NONE;
         if (g_mission.active)
         {
             if (DBG_MQTT_CMD)
@@ -4941,48 +4732,21 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // NEW: Mission advisory select (NO MOTION)
     // 0x210 : "Prepare / preview this mission"
     // ==========================================================
-    if (id == CAN_MISSION_SELECT && len >= 1)
-    {
-        const uint8_t raw = data[0];
-
-        // Sanity / bounds check
-        if (raw >= MISSION_COUNT)
-            return;
-
-        // Explicit semantic conversion
-        const MissionID mid = static_cast<MissionID>(raw);
-
-        // Advisory select only — no motion, no arming
-        g_selectedMission = mid;
-
-        // Acknowledge selection
-        const uint8_t ack[1] = { raw };
-        muppet_can_send(mcp, CAN_MISSION_ACK, ack, 1);
-
+    if (id == CAN_MISSION_SELECT) {
+        g_selectedMission = MISSION_NONE;
+        if (len != 1 || data[0] == MISSION_NONE || !robotModeIs(RobotMode::STBY) || data[0] >= MISSION_COUNT ||
+            !supportedPlan(static_cast<MissionID>(data[0]))) return;
+        g_selectedMission = static_cast<MissionID>(data[0]);
+        selectedAt = now;
+        muppet_can_send(mcp, CAN_MISSION_ACK, data, 1);
         return;
     }
-
-    // ==========================================================
-    // NEW: Mission START (atomic)
-    // 0x200 : data[0] = mission_id, data[1] = GO (1)
-    // ==========================================================
- 
-    if (id == CAN_MISSION_START && len >= 2 && data[1] == 1)
-    {
-        uint8_t mid = data[0];
-
-        if (mid >= MISSION_COUNT) return;
-        if (!robotModeIs(RobotMode::STBY)) return;
-        if (robotModeIs(RobotMode::ESTOP)) return;
-
-
-            if (DBG_MQTT_CMD){
-                Serial.print(F("[MISSION] START ID="));
-                Serial.println(mid);
-            }
-
-        startMission(static_cast<MissionID>(mid));
-        return;
+    if (id == CAN_MISSION_START) {
+        const MissionID selected = g_selectedMission;
+        g_selectedMission = MISSION_NONE; // consume even on mismatch
+        if (len != 2 || data[1] != 1 || selected == MISSION_NONE || data[0] != selected ||
+            now - selectedAt > SELECT_MS || !robotModeIs(RobotMode::STBY)) return;
+        startMission(selected);
     }
 
 }
@@ -4991,13 +4755,21 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
 // CAN RX pump
 // -----------------------------------------------------------------------------
 static void can_rx_pump() {
-  uint16_t id;
-  uint8_t  buf[8];
-  uint8_t  len = muppet_can_receive(mcp, id, buf, sizeof(buf));
-  if (!len) return;
-
-  ledFlashRx();
-  onCanFrame(id, buf, len);
+  // Adafruit MCP2515 returns DLC 0 for both idle and empty frames.
+  // Only idle sets packetId() to -1. Never alias an extended ID to a command.
+  for (unsigned i = 0; i < 8; ++i) {
+    const int len = mcp.parsePacket();
+    const long id = mcp.packetId();
+    if (id < 0) break;
+    if (mcp.packetExtended() || mcp.packetRtr() || len < 0 || len > 8) continue;
+    if (!len && id != CAN_ESTOP_COMMAND && id != CAN_ESTOP_CLEAR) continue;
+    uint8_t buf[8] = {};
+    for (int j = 0; j < len; ++j) buf[j] = (uint8_t)mcp.read();
+    onCanFrame(id, buf, len);
+    ledFlashRx();
+    if (id == CAN_ESTOP_COMMAND || id == CAN_IMU_TILT || id == CAN_TOF_FRONT ||
+        id == CAN_RC_DIAG || id == CAN_RC_PACKET || id == CAN_MISSION_START || id == CAN_ESTOP_CLEAR) break;
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -5113,6 +4885,7 @@ static void reportTaskStats1Hz()
 
 static void ble_ok_heartbeat()
 {
+    if (!bleReady || !robotModeIs(RobotMode::STBY)) return;
     uint32_t now = millis();
 
     if (now - g_ble_ok_last_ms < BLE_OK_INTERVAL_MS)
@@ -5154,7 +4927,7 @@ void setup() {
   pinMode(PIN_BUMPER_IN, INPUT_PULLUP);
   digitalWrite(PIN_BUMPER_PWR, LOW);
 
-  const char *FW_VERSION = "1.2a";
+  const char *FW_VERSION = "1.3c-review";
   Serial.print(F("[BOOT] Node1 FW "));
   Serial.println(FW_VERSION);
   Serial.print(F("[BOOT] Robot: "));
@@ -5171,43 +4944,37 @@ void setup() {
 
   Serial.println(F("[DRIVE] init..."));
   driveBegin();
+  driveStop();
   Serial.println(F("[DRIVE] init done"));
 
 
-  // Init Bluefruit
-  if (!ble.begin(false)) {
-    error(F("[BLE] Bluefruit not found – check wiring"));
-  }
+  // Optional logging must not halt the controller when the module is absent.
+  bleReady = ble.begin(false);
+  if (bleReady) {
+    if (FACTORYRESET_ENABLE) {
+      ble.factoryReset();
+    }
 
-  if (FACTORYRESET_ENABLE) {
-    ble.factoryReset();
-  }
+    ble.echo(false);
+    ble.verbose(false);
 
-  ble.echo(false);
-  ble.verbose(false);
+    ble.info();
 
-  ble.info();
+    if (ble.isConnected()) {
+      ble_log("SYS", "NFO", "ble connected");
+    } else {
+      Serial.println(F("[BLE] not connected (continuing anyway)"));
+    }
 
-  // Optional: wait briefly for BLE connection (non-blocking forever)
-  uint32_t t0 = millis();
-  while (!ble.isConnected() && millis() - t0 < 5000) {
-    delay(100);
-  }
+    // LED behavior (firmware gated)
+    if (ble.isVersionAtLeast(MINIMUM_FIRMWARE_VERSION)) {
+      ble.sendCommandCheckOK("AT+HWModeLED=" MODE_LED_BEHAVIOUR);
+    }
 
-  if (ble.isConnected()) {
-    ble_log("SYS", "NFO", "ble connected");
-  } else {
-    Serial.println(F("[BLE] not connected (continuing anyway)"));
-  }
+    ble.setMode(BLUEFRUIT_MODE_DATA);
 
-  // LED behavior (firmware gated)
-  if (ble.isVersionAtLeast(MINIMUM_FIRMWARE_VERSION)) {
-    ble.sendCommandCheckOK("AT+HWModeLED=" MODE_LED_BEHAVIOUR);
-  }
-
-  ble.setMode(BLUEFRUIT_MODE_DATA);
-
-  ble_log("SYS", "NFO", "logger online");
+    ble_log("SYS", "NFO", "logger online");
+  } else Serial.println(F("[BLE] unavailable"));
 
 
   robotSetMode(RobotMode::STBY);
@@ -5244,6 +5011,9 @@ void loop()
 
     const uint32_t now = millis();
 
+    if (g_selectedMission != MISSION_NONE && now - selectedAt > SELECT_MS)
+        g_selectedMission = MISSION_NONE;
+
     // 2) Safety
     TASK_BEGIN(TASK_SAFETY);
     updateSafety();
@@ -5262,6 +5032,7 @@ void loop()
     rc_drive_update();
     missionTick();
     SentinelResult s = sentinel_tick();
+    sentinelActive = !s.done;
     if (!s.done)
     {
         g_intent_sentinel.vL = s.vL;
@@ -5270,18 +5041,15 @@ void loop()
     }
     TASK_END(TASK_INTENT);
 
-    // 4.5) Gamepad timeout
-    TASK_BEGIN(TASK_MISC);
-    TASK_END(TASK_MISC);
-
+    // RC expiry is enforced in rcHandleArming and at the output gate.
     // 5) Authority
     TASK_BEGIN(TASK_AUTH);
-    updateMotionAuthority(now);
+    updateMotionAuthority(millis());
     TASK_END(TASK_AUTH);
 
     // 6) Apply motion
     TASK_BEGIN(TASK_APPLY);
-    applyMotionAuthority(now);
+    applyMotionAuthority(millis());
     TASK_END(TASK_APPLY);
 
     // 7) Drive backend

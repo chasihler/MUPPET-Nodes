@@ -9,7 +9,8 @@ enum class RobotMode : uint8_t {
     RC,
     AUTO,
     FAULT,
-    ESTOP
+    ESTOP,
+    RC_SELECTED = 7  // disarmed RC reservation; original wire values unchanged
 };
 
 enum MissionID : uint8_t {

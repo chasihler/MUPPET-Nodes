@@ -5,6 +5,7 @@
 #include "muppet_core.h"
 #include "muppet_can.h"
 #include "muppet_can_ids.h"
+#include "muppet_version.h"
 
 // -----------------------------------------------------------------------------
 // Node-4 LiDAR
@@ -141,6 +142,14 @@ void setup()
 // -----------------------------------------------------------------------------
 void loop()
 {
+    uint16_t id = 0;
+    uint8_t buf[8];
+    const uint8_t len = muppet_can_receive(CANbus, id, buf, 8);
+    if (len && id == CAN_NODE_QUERY && !CANbus.packetExtended() && !CANbus.packetRtr()) {
+        uint8_t reply[8];
+        if (MuppetVersion::respond(4, buf, len, reply))
+            muppet_can_send(CANbus, CAN_NODE_REPLY, reply, sizeof reply);
+    }
     // -------------------- LiDAR ingest --------------------
     lidar.poll(300);
 

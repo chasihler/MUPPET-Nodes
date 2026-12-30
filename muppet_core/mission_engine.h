@@ -51,6 +51,7 @@ inline const char* robotModeStr(RobotMode m)
       case RobotMode::AUTO:  return "AUTO";
       case RobotMode::FAULT: return "FAULT";
       case RobotMode::ESTOP: return "ESTOP";
+      case RobotMode::RC_SELECTED: return "RC_SELECTED";
       default:               return "?";
     }
 }

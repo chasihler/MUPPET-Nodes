@@ -1,3 +1,9 @@
+// ASFN · Gonzo diagnostic profile. Define MUPPET_NODE3_LEGACY for the original fusion sketch.
+#ifndef MUPPET_NODE3_LEGACY
+#include "gonzo3_diag.h"
+void setup(){ Gonzo3::begin(); }
+void loop(){ Gonzo3::tick(); }
+#else
 /*
  * MUPPET_Node3_AdvancedSensors_v1.0c.ino
  * ASFN — Advanced Sensor Fusion Node 3
@@ -48,6 +54,7 @@ static bool DEBUG_MISC   = DEBUG_MISC_EN;
 #include "muppet_core.h"
 #include "muppet_can.h"
 #include "muppet_can_ids.h"
+#include "muppet_version.h"
 
 // =============================================================
 // Debug print helper
@@ -472,6 +479,11 @@ void loop()
     uint8_t  data[8];
     uint8_t  len;
     while ((len = muppet_can_receive(CANbus, id, data, 8))) {
+      if (len && id == CAN_NODE_QUERY && !CANbus.packetExtended() && !CANbus.packetRtr()) {
+          uint8_t reply[8];
+          if (MuppetVersion::respond(3, data, len, reply))
+              muppet_can_send(CANbus, CAN_NODE_REPLY, reply, sizeof reply);
+      }
       handleCAN(id, data, len);
     }
   }
@@ -514,3 +526,5 @@ void loop()
     sendHB();
   }
 }
+
+#endif

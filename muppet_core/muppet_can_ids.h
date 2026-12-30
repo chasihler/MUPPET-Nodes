@@ -10,8 +10,8 @@
 // -------------------------------------------------------------
 // 0x100–0x10F : System / Heartbeats
 
-static constexpr uint16_t CAN_SYSTEM_FAULTS     = 0x102;
-static constexpr uint16_t CAN_SYSTEM_MODE       = 0x103;   // STBY/RC/AUTO/FAULT/ESTOP
+static constexpr uint16_t CAN_SYSTEM_FAULTS     = 0x102;   // legacy 1-byte mask or v1 8-byte safety snapshot
+static constexpr uint16_t CAN_SYSTEM_MODE       = 0x103;   // mode byte: 0..6 unchanged, 7 = RC_SELECTED (disarmed)
 static constexpr uint16_t CAN_SYSTEM_RESET      = 0x104;   // safety reset commands (e.g. tilt)
 
 static constexpr uint16_t CAN_ESTOP_COMMAND     = 0x10A;   // Pi → Node1: Emergency Stop
@@ -48,7 +48,7 @@ static constexpr uint16_t CAN_MISSION_SELECT = 0x210;
 // -------------------------------------------------------------
 static constexpr uint16_t CAN_RC_PACKET         = 0x300;   // CH1, CH2, valid
 static constexpr uint16_t CAN_RC_OVERRIDE       = 0x301;
-static constexpr uint16_t CAN_RC_DIAG           = 0x302;
+static constexpr uint16_t CAN_RC_DIAG           = 0x302; // byte 7 bit 0: one-shot select request
 
 // -----------------------------------------------------------------------------
 // Mission semantic events (Phase 2)
@@ -173,3 +173,8 @@ static constexpr uint16_t CAN_ACC_SERVO1_POS = 0x520;  // SERVO1 set position 0-
 static constexpr uint16_t CAN_ACC_SERVO2_POS = 0x521;  // SERVO2 set position 0-180 degrees
 static constexpr uint16_t CAN_ACC_SERVO3_POS = 0x522;  // SERVO3 set position 0-180 degrees
 static constexpr uint16_t CAN_ACC_SERVO4_POS = 0x523;  // SERVO4 set position 0-180 degrees
+// Addressed health check v1. Standard data frames, no broadcast.
+// Request [node, token]. Response [node, token, state, offered, available, protocol, series:major, build].
+// State 0 unknown, 1 ready, 2 degraded, 3 fault. Service bits are node-specific.
+static constexpr uint16_t CAN_NODE_QUERY = 0x11C;
+static constexpr uint16_t CAN_NODE_REPLY = 0x11D;
