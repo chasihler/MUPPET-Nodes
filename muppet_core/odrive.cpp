@@ -3,6 +3,7 @@
 #include "muppet_can.h"
 #include "muppet_can_ids.h"
 #include "odrive.h"
+#include "drive_polarity.h"
 #include "muppet_core.h"
 
 
@@ -354,7 +355,7 @@ void odriveTask(Adafruit_MCP2515 &can)
 // -----------------------------------------------------------------------------
 //  RX handler: decode ODrive CAN frames
 // -----------------------------------------------------------------------------
-void odriveOnCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
+void odriveOnCanFrame(uint16_t id, const uint8_t *data, uint8_t len, bool gonzoPolarity)
 {
     // Extract axis and cmd from S1 ID layout
     uint8_t  node_id = (uint8_t)(id >> 5);
@@ -440,8 +441,8 @@ if (cmd == ODRV_CMD_GET_ENCODER_ESTIMATES && len == 8) {
     // LEFT AXIS
     // -------------------------------------
     if (node_id == ODRV_AXIS_LEFT) {
-        encoderPos_L = pos;
-        encoderVel_L = vel;
+        encoderPos_L = DrivePolarity::rawToForward(pos, false, gonzoPolarity);
+        encoderVel_L = DrivePolarity::rawToForward(vel, false, gonzoPolarity);
 
         // Update timing diagnostics
         enc1_prev_ms   = enc1_last_ms;
@@ -461,9 +462,9 @@ if (cmd == ODRV_CMD_GET_ENCODER_ESTIMATES && len == 8) {
     // RIGHT AXIS
     // -------------------------------------
     else if (node_id == ODRV_AXIS_RIGHT) {
-        // NOTE — your robot defines RIGHT axis as reversed
-        encoderPos_R = -pos;
-        encoderVel_R = -vel;
+        // Normalize both wheels to chassis-forward, not raw motor direction.
+        encoderPos_R = DrivePolarity::rawToForward(pos, true, gonzoPolarity);
+        encoderVel_R = DrivePolarity::rawToForward(vel, true, gonzoPolarity);
 
         enc2_prev_ms   = enc2_last_ms;
         enc2_last_ms   = now;

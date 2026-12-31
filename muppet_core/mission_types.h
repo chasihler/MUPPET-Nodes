@@ -116,7 +116,12 @@ enum MissionAbortReason : uint8_t {
     ABORT_COLLISION,
     ABORT_LOW_BATT,
     ABORT_END_OF_MISSION,
-    ABORT_HEADING_SANITY
+    ABORT_HEADING_SANITY,
+    // Additive wire values. Preserve mission codes 0..14 for existing consumers.
+    ABORT_VELOCITY_ERROR = 15,
+    ABORT_AUTHORITY_ERROR = 16,
+    ABORT_ENCODER_FEEDBACK_LOSS = 17,
+    ABORT_ODOMETRY_ERROR = 18
 };
 
 

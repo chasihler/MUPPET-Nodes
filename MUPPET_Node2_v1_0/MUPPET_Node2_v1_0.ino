@@ -205,6 +205,7 @@ static constexpr uint8_t SM_TOF_SIDE  = 1 << 4;
 // -----------------------------------------------------------------------------
 #if defined(ROBOT_GONZO)
 #include "gonzo_range.h"
+#include "gonzo_imu_mount.h"
 constexpr uint8_t offered = SM_BUZZER | SM_IMU | SM_TOF_FRONT | SM_TOF_SIDE;
 #else
 #define PCAADDR        0x70
@@ -296,8 +297,10 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     const uint8_t tone = data[0];
     if (tone == 0) buzzer.off();
     else if (tone == 1 || tone == 2 || tone == 9) {
-      buzzerOK = buzzer.configureBuzzer(tone == 9 ? 500 : tone == 2 ? 1800 : 1000,
-                  tone == 1 ? 90 : 250, SFE_QWIIC_BUZZER_VOLUME_MID) == ksfTkErrOk &&
+      // Use the piezo's strongest acoustic band; preserve distinct tones and durations.
+      buzzerOK = buzzer.configureBuzzer(tone == 9 ? SFE_QWIIC_BUZZER_RESONANT_FREQUENCY :
+                                      tone == 2 ? 3100 : 2400,
+                  tone == 1 ? 90 : 250, SFE_QWIIC_BUZZER_VOLUME_MAX) == ksfTkErrOk &&
                  buzzer.on() == ksfTkErrOk;
     }
     return;
@@ -453,6 +456,13 @@ static void imu_poll()
         lastSequence = val.sequence;
         sampleAt = millis();
         imuSample = newTilt = newHeading = true;
+#if defined(ROBOT_GONZO)
+        // Publish the chassis attitude once, at the sensor source.
+        // Node 1's Gonzo mount mapping is identity; do not correct twice.
+        const auto body = GonzoImuMount::chassis(q.real, q.i, q.j, q.k, norm);
+        quatToEuler(body.w, body.x, body.y, body.z,
+                    imu_roll_deg, imu_pitch_deg, imu_yaw_deg);
+#else
         quatToEuler(
           val.un.arvrStabilizedGRV.real,
           val.un.arvrStabilizedGRV.i,
@@ -462,6 +472,7 @@ static void imu_poll()
           imu_pitch_deg,
           imu_yaw_deg
         );
+#endif
 
         if (imu_yaw_deg > 180.0f)  imu_yaw_deg -= 360.0f;
         if (imu_yaw_deg < -180.0f) imu_yaw_deg += 360.0f;

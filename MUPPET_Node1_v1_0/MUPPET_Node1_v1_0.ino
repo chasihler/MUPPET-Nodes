@@ -32,6 +32,7 @@
 #include "muppet_safety_status.h"
 #include "muppet_version.h"
 #include "odrive.h"
+#include "drive_polarity.h"
 // Pico 2 is the Arduino core target for the Waveshare RP2350-CAN carrier.
 // Keep Feather builds on the legacy selection unless overridden build-wide.
 #if defined(ARDUINO_RASPBERRY_PI_PICO_2)
@@ -48,6 +49,19 @@
 #endif
 #endif
 #include "robots_def.h"
+#if MCEN_WAVESHARE_CAN
+#include "gonzo_stand_turn.h"
+#include "gonzo_drive_guard.h"
+#include "gonzo_poll_schedule.h"
+#include "gonzo_drive_boot.h"
+#include "gonzo_test_range.h"
+static GonzoStandTurn::Test standTurn;
+static GonzoTestRange::Tracker testRange;
+static GonzoTestRange::Pause testRangePause;
+static bool rangePauseReportPending=false, rangeHoldReported=false;
+static uint8_t speedRecoveryStagePending=0, speedRecoveryDetail=0;
+
+#endif
 
 #if ROBOT_USE_STEPPER
 #include "muppet_drive_stepper.h"
@@ -77,19 +91,19 @@ Need to work on: Progress detection and recovery semantics
 // -----------------------------------------------------------------------------
 static bool DBG_CAN      = false;
 static bool DBG_CAN_ALL  = false;
-static bool DBG_CAN_TX   = true;
-static bool DBG_MISC     = true;
+static bool DBG_CAN_TX   = false;
+static bool DBG_MISC     = false;
 static bool DBG_RC       = false;
 static bool DBG_IMU      = false;
 static bool DBG_TASK     = false;
-static bool DBG_TASKS    = true;
+static bool DBG_TASKS    = false;
 static bool DBG_ENCODERS = false;
-static bool DBG_DISTANCE = true;
+static bool DBG_DISTANCE = false;
 static bool DBG_CAN_RX   = false;
 static bool DBG_SENSORS  = false;
 static bool DBG_MOTION   = false; 
-static bool DBG_WALL_FOLLOW = true; 
-static bool DBG_MQTT_CMD = true;
+static bool DBG_WALL_FOLLOW = false; 
+static bool DBG_MQTT_CMD = false;
 
 // -----------------------------------------------------------------------------
 // Hardware instances
@@ -228,6 +242,7 @@ enum class MissionWarning : uint8_t {
     FRONT_TOF_STALE = 1 << 0,
     RIGHT_TOF_STALE = 1 << 1,
     LEFT_TOF_STALE  = 1 << 2,
+    ODOMETER_WARNING = 1 << 3,
 };
 
 
@@ -499,6 +514,7 @@ static const char* motionAuthorityToStr(MotionAuthority a)
 
 
 static MotionAuthority resolveMotionAuthority(uint32_t now);
+static void captureGate(uint8_t site,MissionAbortReason reason,uint32_t now,uint8_t checked,uint8_t result);
 
 
 // ----------------------------------------------------------------------------
@@ -721,6 +737,10 @@ static const char* abortReasonToStr(MissionAbortReason r) {
     case ABORT_TARGET_LOSS:    return "TARGET_LOST";
     case ABORT_OVERSHOOT:      return "OVERSHOOT";
     case ABORT_SENSOR_LOSS:    return "SENSOR_LOSS";
+    case ABORT_VELOCITY_ERROR: return "VELOCITY_ERROR";
+    case ABORT_AUTHORITY_ERROR: return "AUTHORITY_ERROR";
+    case ABORT_ENCODER_FEEDBACK_LOSS: return "ENCODER_FEEDBACK_LOSS";
+    case ABORT_ODOMETRY_ERROR: return "ODOMETRY_ERROR";
     case ABORT_SUPERVISOR:     return "SUPERVISOR";
     case ABORT_COLLISION:      return "COLLISION";
     case ABORT_LOW_BATT:       return "LOW_BATT";
@@ -1003,6 +1023,9 @@ static const float TILT_FAULT_DEG = ROBOT.tilt_fault_deg;
 // system fault bits
 static uint8_t          g_systemFaultBits       = 0;
 static constexpr uint8_t FAULT_BIT_TILT         = 0x01;
+static constexpr uint8_t FAULT_BIT_UNAUTHORIZED_DRIVE = 0x02; // legacy decode/reset only; commissioning latch disabled
+static constexpr uint8_t FAULT_BIT_DRIVE_SAFETY = 0x80; // actual movement, active authority discrepancy, or unconfirmed stop
+static constexpr uint8_t FAULT_BIT_DRIVE_STARTUP = 0x40;
 
 bool robotInAutoMode = false;
 
@@ -1096,6 +1119,7 @@ static constexpr uint16_t TOF_FRONT_MIN_VALID  = 50;    // ignore closer nonsens
 static constexpr uint16_t TOF_FRONT_MAX_VALID  = 4000;  // beyond this: "no obstacle"
 
 // Collision shaping zones (forward direction)
+static constexpr uint16_t TEST_FRONT_CLEARANCE_MM = 150; // stand TEST only
 static constexpr uint16_t TOF_SOFT_ZONE_MM     = 300;   // start soft slow-down
 static constexpr uint16_t TOF_CREEP_ZONE_MM    = 150;   // contact mode: creep zone
 static constexpr uint16_t TOF_HARD_STOP_MM     = 75;   // always hard-stop below this
@@ -1420,9 +1444,9 @@ static const MissionStep mission_HALL_FOLLOW_TEST[] = {
 
 // ============================================================
 #if MCEN_WAVESHARE_CAN
-// Only TEST is selectable on the stand. No distance or heading dependency.
+// Only TEST is selectable on the stand. One encoder-measured motor revolution.
 static const MissionStep mission_TEST[] = {
-    {MissionAction::ACT_DRIVE_FWD_TIME, GONZO_STAND_RPS, 0, GONZO_TEST_MS,
+    {MissionAction::ACT_DRIVE_FWD_TIME, GonzoStandTurn::speed, 0, GonzoStandTurn::timeoutMs,
      STEP_FLAG_NONE, StallPolicy::STALL_ABORT, false, CollisionMode::COLLISION_SOFT_STOP},
     {MissionAction::ACT_END, 0, 0, 0, STEP_FLAG_NONE, StallPolicy::STALL_IGNORE,
      false, CollisionMode::COLLISION_NONE}
@@ -1956,8 +1980,69 @@ constexpr uint8_t ids[] = {GonzoDrive::port, GonzoDrive::starboard};
 struct Axis { uint32_t stamp, errors; uint8_t state; bool seen; };
 static Axis axes[2] = {};
 static bool requested, running, failed;
+static bool holding, stopping, stopFailed, bootAdopted, stopIssuedForFault;
+static uint8_t holdMask;
+static uint32_t stopAt, holdWrite, holdStart;
+static float holdL, holdR;
 static uint32_t requestAt, lastWrite;
+static constexpr uint32_t armTimeoutMs = 3000;
+static constexpr float stoppedRps = 0.02f, unexpectedRps = 0.05f, unexpectedTurns = 0.05f;
+static bool stationary(uint32_t now) {
+    return feedbackReady(now) && now-enc1_last_ms <= 200 && now-enc2_last_ms <= 200 &&
+           fabsf(encoderVel_L) <= stoppedRps && fabsf(encoderVel_R) <= stoppedRps;
+}
+// Additive, event-only mission/drivetrain diagnostic, 0x208.
+// stage: 1 range, 2 sensors, 3 drive preflight, 4 arming, 5 ready,
+// 6 arm/drive failure, 7 zero hold, 8 unexpected movement, 9 stop failure,
+// 10 standby hold released, 11 unowned standby state stopped,
+// 12 TEST zero pause, 13 fresh range resume, 14 recovery abort,
+// 15/16 overspeed recovery, 17/18 one-sample hold/clear, 19 settle wait, 20 settle timeout.
+static void report(uint8_t stage, uint8_t detail=0) {
+    const uint16_t mm = tof_front_valid && millis()-tof_front_last_ms<=TOF_FRONT_STALE_MS ? tof_front_mm : uint16_t(65535);
+    uint8_t b[8] = {1,stage,detail,axes[0].seen?axes[0].state:uint8_t(255),
+        axes[1].seen?axes[1].state:uint8_t(255),uint8_t(mm),
+        uint8_t(mm>>8),uint8_t(TEST_FRONT_CLEARANCE_MM)};
+    muppet_can_send(mcp, 0x208, b, sizeof b);
+    Serial.printf("[DRIVE] stage=%u detail=%u states=%u/%u range=%u threshold=%u\n",
+        stage,detail,b[3],b[4],tof_front_mm,TEST_FRONT_CLEARANCE_MM);
+}
+static GonzoDriveGuard::Guard unexpected;
+static GonzoBoot::Startup startup;
+static GonzoBoot::Diagnostic driveDiag;
+static bool bootCalibrationError = false;
 
+static void recordDriveDiag(GonzoBoot::Reason reason, uint32_t now, uint8_t axis=0xff,
+                            uint8_t state=0xff, uint32_t errors=0) {
+    if (driveDiag.reason != GonzoBoot::Reason::None) return;
+    driveDiag.record(reason, startup.phase(now, robotModeIs(RobotMode::BOOT)), axis, state, errors);
+    Serial.printf("[DRIVE] first fault: reason=%u phase=%u axis=%u state=%u errors=0x%08lx\n",
+                  unsigned(driveDiag.reason), unsigned(driveDiag.phase), unsigned(axis),
+                  unsigned(state), (unsigned long)errors);
+}
+static void observeAxis(unsigned i, uint32_t now) {
+    const auto &a=axes[i];
+    if (startup.passiveCalibration(robotModeIs(RobotMode::BOOT), a.state)) {
+        if (a.errors) {
+            bootCalibrationError=true;
+            recordDriveDiag(GonzoBoot::Reason::CalibrationError, now, i, a.state, a.errors);
+        }
+        return;
+    }
+    // Closed-loop at cold boot is a provisional observation only.
+    // No enable is sent; after quiet, verify stationary and establish zero.
+    if (robotModeIs(RobotMode::BOOT) && !startup.finished &&
+        a.state == AXIS_STATE_CLOSED_LOOP_CONTROL && !a.errors &&
+        (!bootAdopted || (holding && (holdMask&(1u<<i))))) return;
+    // Owned hold may lose an axis to IDLE without automatically re-enabling it.
+    if (holding && a.state == AXIS_STATE_IDLE) holdMask &= ~(1u<<i);
+    const bool owned = requested || (holding && (holdMask & (1u<<i)) &&
+                         a.state == AXIS_STATE_CLOSED_LOOP_CONTROL);
+    const bool confirming = stopping && a.state == AXIS_STATE_CLOSED_LOOP_CONTROL;
+    if (!owned && !confirming && a.state != AXIS_STATE_IDLE) {
+        recordDriveDiag(GonzoBoot::Reason::UnexpectedState, now, i, a.state, a.errors);
+        unexpected.observe(false, false, a.state, AXIS_STATE_IDLE);
+    }
+}
 static bool send(uint8_t axis, uint8_t command, const void *payload, uint8_t len) {
     // Same command layout in 0.5.6 and S1. Pad the state word to DLC 8,
     // matching ODriveArduino. The MUPPET transport remains standard ID.
@@ -1970,16 +2055,33 @@ static bool send(uint8_t axis, uint8_t command, const void *payload, uint8_t len
     for (uint8_t i = 0; i < 8; ++i) mcp.write(i < len ? bytes[i] : uint8_t(0));
     return mcp.endPacket();
 }
-static bool velocities(float left, float right) {
-    const float a[] = {left, 0}, b[] = {right, 0};
-    const bool ok = send(ids[0], ODRV_CMD_SET_INPUT_VEL, a, sizeof a);
-    return send(ids[1], ODRV_CMD_SET_INPUT_VEL, b, sizeof b) && ok;
+static bool velocities(float left, float right, bool diagnose = false) {
+    // Preserve legacy intent signs internally; invert only the Gonzo wire commands.
+    const float a[] = {DrivePolarity::intentToRaw(left, true), 0},
+                b[] = {DrivePolarity::intentToRaw(right, true), 0};
+    const bool portOK = send(ids[0], ODRV_CMD_SET_INPUT_VEL, a, sizeof a);
+    const bool starboardOK = send(ids[1], ODRV_CMD_SET_INPUT_VEL, b, sizeof b);
+    if (diagnose) {
+        if (!portOK) g_systemFaultBits |= GonzoPoll::velocityFault(0);
+        if (!starboardOK) g_systemFaultBits |= GonzoPoll::velocityFault(1);
+    }
+    return portOK && starboardOK;
 }
-static void stop() {
-    requested = running = false;
-    velocities(0, 0);
+static bool stop() {
+    requested = running = holding = false;
+    g_selectedMission = MISSION_NONE; // never retain a pre-stop START reservation
+    holdMask = 0;
+    stopping = true;
+    if (robotIsFaulted()) stopIssuedForFault=true;
+    stopAt = millis();
+    bool ok = velocities(0, 0);
+    // Require fresh heartbeats before any subsequent idle polling/enable.
+    for (auto &a : axes) a.seen = false;
     const uint32_t idle = AXIS_STATE_IDLE;
-    for (auto id : ids) send(id, ODRV_CMD_SET_AXIS_STATE, &idle, sizeof idle);
+    for (auto id : ids) ok &= send(id, ODRV_CMD_SET_AXIS_STATE, &idle, sizeof idle);
+    stopFailed = !ok;
+    if (!ok) report(9);
+    return ok;
 }
 static void heartbeat(uint16_t id, const uint8_t *data, uint8_t len) {
     for (int i=0; i<2; ++i) {
@@ -1996,10 +2098,34 @@ static void heartbeat(uint16_t id, const uint8_t *data, uint8_t len) {
         a.state = data[4];
         a.stamp = millis();
         a.seen = true;
+        observeAxis(i, a.stamp);
         if (requested && (a.errors || (a.state != AXIS_STATE_CLOSED_LOOP_CONTROL &&
                                       (running || a.state != AXIS_STATE_IDLE))))
             failed = true;
     }
+}
+// MKS legacy replies to DLC-0 RTRs; it does not broadcast encoder feedback.
+static bool pollLegacyEncoders(uint32_t now, bool diagnose = false) {
+    if (!startup.elapsed(now)) return true; // no reads in the quiet window
+    if (GonzoDrive::pollEncoders) return true;
+    static GonzoPoll::Schedule schedule;
+    const int slot = schedule.take(now);
+    if (slot < 0) return true;
+    const uint16_t id = (ids[slot] << 5) | ODRV_CMD_GET_ENCODER_ESTIMATES;
+    const bool opened = GONZO_ODRIVE_EXTENDED ? mcp.beginExtendedPacket(id, 0, true)
+                                             : mcp.beginPacket(id, 0, true);
+    const bool ok = opened && mcp.endPacket();
+    // Idle sampling is observational only. Active TX failure still aborts.
+    if (!ok && diagnose) g_systemFaultBits |= GonzoPoll::encoderFault(slot);
+    return ok;
+}
+static void pollIdleEncoders(uint32_t now) {
+    if (unexpected.latched || requested || running || stopping || holding || (!robotModeIs(RobotMode::STBY) && !robotModeIs(RobotMode::RC_SELECTED))) return;
+    for (const auto &a : axes)
+        if (!a.seen || a.state != AXIS_STATE_IDLE || now - a.stamp >= GonzoDrive::timeoutMs ||
+            (a.errors & ~0x800u)) return;
+    // No auto-clear. Idle watchdog fault is allowed for observation ONLY.
+    pollLegacyEncoders(now);
 }
 static void pollVoltage(uint32_t now) {
     static_assert(GonzoDrive::voltageId == ((GonzoDrive::voltageAxis << 5) | ODRV_CMD_BUS_VI));
@@ -2007,8 +2133,8 @@ static void pollVoltage(uint32_t now) {
     static bool polled;
     const Axis &a = axes[GonzoDrive::voltageAxis == ids[0] ? 0 : 1];
     // One remote request per new idle heartbeat. Never clear an idle error.
-    if (!GonzoDrive::pollIdleVoltage || requested || running || (!robotModeIs(RobotMode::STBY) && !robotModeIs(RobotMode::RC_SELECTED)) ||
-        !a.seen || a.state != AXIS_STATE_IDLE || now - a.stamp >= GonzoDrive::timeoutMs ||
+    if (!startup.elapsed(now) || !GonzoDrive::pollIdleVoltage || unexpected.latched || requested || running || stopping || (!robotModeIs(RobotMode::STBY) && !robotModeIs(RobotMode::RC_SELECTED)) ||
+        !a.seen || (a.state != AXIS_STATE_IDLE && !(holding && a.state == AXIS_STATE_CLOSED_LOOP_CONTROL)) || now - a.stamp >= GonzoDrive::timeoutMs ||
         (polled && (consumed == a.stamp || now - lastPoll < GonzoDrive::voltagePollMs))) return;
     polled = true;
     consumed = a.stamp;
@@ -2025,50 +2151,481 @@ static bool healthy(uint32_t now) {
 static bool both(uint8_t state) {
     return axes[0].state == state && axes[1].state == state;
 }
+static bool permissibleStates() {
+    for (const auto &a:axes)
+        if (a.state != AXIS_STATE_IDLE && a.state != AXIS_STATE_CLOSED_LOOP_CONTROL) return false;
+    return true;
+}
+static bool establishHold(uint32_t now, bool configure) {
+    if (!healthy(now) || !permissibleStates() || !stationary(now)) return false;
+    // Configure only when taking ownership of an observed boot closed-loop.
+    // Zero is sent before and after mode configuration. Never enable IDLE here.
+    if (configure && !velocities(0,0,true)) return false;
+    const uint32_t mode[] = {2, 1};
+    if (configure) for (unsigned i=0;i<2;++i)
+        if (axes[i].state == AXIS_STATE_CLOSED_LOOP_CONTROL &&
+            !send(ids[i], ODRV_CMD_SET_CONTROLLER_MODE, mode, sizeof mode)) return false;
+    if (!velocities(0,0,true)) return false;
+    holdMask = 0;
+    for (unsigned i=0;i<2;++i)
+        if (axes[i].state == AXIS_STATE_CLOSED_LOOP_CONTROL) holdMask |= 1u<<i;
+    holding = holdMask != 0;
+    requested = running = false;
+    holdWrite = holdStart = now;
+    holdL=encoderPos_L; holdR=encoderPos_R;
+    return true;
+}
 static bool begin(uint32_t now) {
-    if (!healthy(now) || !both(AXIS_STATE_IDLE) ||
-        fabsf(encoderVel_L) > 0.05f || fabsf(encoderVel_R) > 0.05f) return false;
-    // Node 1 generates the ramp. Do not stack another velocity ramp on the drive.
-    const uint32_t mode[] = {2, 1}; // VELOCITY_CONTROL, PASSTHROUGH
-    const uint32_t closed = AXIS_STATE_CLOSED_LOOP_CONTROL;
-    bool ok = true;
-    for (auto id : ids) ok &= send(id, ODRV_CMD_SET_CONTROLLER_MODE, mode, sizeof mode);
-    ok &= velocities(0, 0);
-    if (ok) {
-        for (auto id : ids) ok &= send(id, ODRV_CMD_SET_AXIS_STATE, &closed, sizeof closed);
+    // START is processed in the RX pump before service(); a new request
+    // must not erase evidence of unexpected motion in the previous hold.
+    if (holding && feedbackReady(now) &&
+        (fabsf(encoderVel_L)>unexpectedRps || fabsf(encoderVel_R)>unexpectedRps ||
+         fabsf(encoderPos_L-holdL)>unexpectedTurns || fabsf(encoderPos_R-holdR)>unexpectedTurns)) {
+        report(8); g_systemFaultBits |= FAULT_BIT_DRIVE_SAFETY;
+        recordDriveDiag(GonzoBoot::Reason::ReadinessLost,now);
+        stop(); robotSetMode(RobotMode::FAULT); return false;
     }
-    if (!ok) { stop(); robotSetMode(RobotMode::FAULT); return false; }
-    requestAt = lastWrite = now;
-    failed = running = false;
+    if (!startup.finished || !startup.elapsed(now) || unexpected.latched || stopping ||
+        !healthy(now) || !permissibleStates() || !stationary(now)) {
+        report(3, (!healthy(now)?1:0)|(!stationary(now)?2:0)|
+                  (!permissibleStates()?4:0)|(stopping?8:0)|
+                  (!startup.finished||unexpected.latched?16:0)); return false;
+    }
+    for (unsigned i=0;i<2;++i) {
+        if (axes[i].state == AXIS_STATE_CLOSED_LOOP_CONTROL && !(holding && (holdMask&(1u<<i)))) {
+            report(3, uint8_t(32u<<i)); return false;
+        }
+    }
+    const uint32_t mode[] = {2, 1}, closed = AXIS_STATE_CLOSED_LOOP_CONTROL;
+    // Zero before any mode changes, configure IDLE axes only; existing hold is owned.
+    bool ok = velocities(0,0,true);
+    for (unsigned i=0;i<2 && ok;++i)
+        if (axes[i].state == AXIS_STATE_IDLE)
+            ok = send(ids[i], ODRV_CMD_SET_CONTROLLER_MODE, mode, sizeof mode);
+    if (ok) ok = velocities(0,0,true);
+    for (unsigned i=0;i<2 && ok;++i)
+        if (axes[i].state == AXIS_STATE_IDLE)
+            ok = send(ids[i], ODRV_CMD_SET_AXIS_STATE, &closed, sizeof closed);
+    if (!ok) { report(6,1); stop(); robotSetMode(RobotMode::FAULT); return false; }
+    holdL=encoderPos_L; holdR=encoderPos_R;
+    requestAt = lastWrite = millis();
+    failed = running = holding = false;
+    holdMask = 0;
     requested = true;
+    report(4);
     return true;
 }
 static void service(uint32_t now) {
+    if (!robotIsFaulted()) stopIssuedForFault=false;
+    // Ingested heartbeats can set the latch even if a later heartbeat
+    // in the same CAN RX pump reports IDLE. Check cached observations too.
+    if (!requested)
+        for (unsigned i=0;i<2;++i)
+            if (axes[i].seen && now-axes[i].stamp < GonzoDrive::timeoutMs)
+                observeAxis(i, now); // phase, not timestamp ageing, classifies calibration
+    if (stopping && robotIsFaulted()) stopIssuedForFault=true;
+    if (stopping && !stopFailed && healthy(now) && both(AXIS_STATE_IDLE)) {
+        stopping=false;
+        if (unexpected.pending) unexpected.didAttempt(now);
+        if (!robotIsFaulted() && (robotModeIs(RobotMode::STBY) || robotModeIs(RobotMode::RC_SELECTED))) {
+            unexpected.clear(true);
+            driveDiag = {};
+            enc1_valid=enc2_valid=false; // require new samples before a separate START
+        }
+    }
+    if (stopping && now-stopAt >= GonzoDrive::timeoutMs) {
+        report(9);
+        if (!robotModeIs(RobotMode::ESTOP)) robotSetMode(RobotMode::FAULT);
+        else faultBeforeStop=true;
+        g_systemFaultBits |= FAULT_BIT_DRIVE_SAFETY;
+        stop(); // bounded retry of stop only
+    }
+    if (stopping && stopFailed) {
+        if (!robotModeIs(RobotMode::ESTOP)) robotSetMode(RobotMode::FAULT);
+        else faultBeforeStop=true;
+        g_systemFaultBits |= FAULT_BIT_DRIVE_SAFETY;
+    }
+    if (unexpected.latched) {
+        const bool disarmed = !requested && !g_mission.active &&
+            (robotModeIs(RobotMode::STBY) || robotModeIs(RobotMode::RC_SELECTED));
+        g_selectedMission = MISSION_NONE;
+        if (!disarmed && !robotIsFaulted()) {
+            // BOOT or active authority discrepancy remains a genuine fault.
+            g_systemFaultBits |= robotModeIs(RobotMode::BOOT) ?
+                FAULT_BIT_DRIVE_STARTUP : FAULT_BIT_DRIVE_SAFETY;
+            robotSetMode(RobotMode::FAULT);
+            if (g_mission.active) missionAbort(ABORT_CAN_FAULT);
+            else sendMissionFault(ABORT_CAN_FAULT);
+        }
+        // Experimental standby policy: stop, confirm IDLE, then permit a new
+        // deliberate selection. No unauthorized-activation fault latch.
+        if (unexpected.due(now) && !stopping) {
+            unexpected.didAttempt(now);
+            if (disarmed) report(11);
+            if (!stop()) {
+                g_systemFaultBits |= FAULT_BIT_DRIVE_SAFETY;
+                if (robotModeIs(RobotMode::ESTOP)) faultBeforeStop=true;
+                else robotSetMode(RobotMode::FAULT);
+            }
+        }
+        return;
+    }
+    if (stopping) return;
+    if (holding && robotModeIs(RobotMode::BOOT)) return;
+    if (holding) {
+        const bool safeMode=robotModeIs(RobotMode::STBY)||robotModeIs(RobotMode::RC_SELECTED);
+        const bool motion=feedbackReady(now) &&
+            (fabsf(encoderVel_L)>unexpectedRps || fabsf(encoderVel_R)>unexpectedRps ||
+             fabsf(encoderPos_L-holdL)>unexpectedTurns || fabsf(encoderPos_R-holdR)>unexpectedTurns);
+        // Each bit identifies the actual internal gate at the fault instant.
+        // External CAN seeing a reply does not prove our RX accepted it.
+        const bool portOK=enc1_valid && now-enc1_last_ms<=200 &&
+            isfinite(encoderPos_L) && isfinite(encoderVel_L);
+        const bool starOK=enc2_valid && now-enc2_last_ms<=200 &&
+            isfinite(encoderPos_R) && isfinite(encoderVel_R);
+        const uint8_t blocked=(!safeMode?1:0)|(!healthy(now)?2:0)|
+            (!permissibleStates()?4:0)|(bumperTriggered?8:0)|
+            (!tiltReady(now)?16:0)|(!(rangeReady(now)||testRange.clear(now))?32:0)|
+            (!portOK?64:0)|(!starOK?128:0);
+        if (blocked || motion || !feedbackReady(now)) {
+            // Preserve 1.0.12's conservative stop gates, but a lost standby
+            // hold is not a latched unauthorized-activation fault.
+            const uint8_t reason = blocked ? blocked : uint8_t(0xC0);
+            if (motion) report(8);
+            else report(10,reason);
+            const bool ok=stop();
+            if (motion || !ok || !safeMode) {
+                g_systemFaultBits |= FAULT_BIT_DRIVE_SAFETY;
+                recordDriveDiag(GonzoBoot::Reason::ReadinessLost,now);
+                if (!robotModeIs(RobotMode::ESTOP)) robotSetMode(RobotMode::FAULT);
+                else faultBeforeStop=true;
+            } else {
+                // Clear the reservation; stop confirmation and fresh samples
+                // required before a new explicit mission selection/start.
+                robotSetMode(RobotMode::STBY);
+            }
+            return;
+        }
+        if (!holdMask) { holding=false; return; }
+        if (now-holdWrite>=50) {
+            if (!velocities(0,0,true)) { report(6,3); stop(); robotSetMode(RobotMode::FAULT); return; }
+            holdWrite=now;
+        }
+        if (!pollLegacyEncoders(now,true)) { report(6,4); stop(); robotSetMode(RobotMode::FAULT); }
+        return;
+    }
     if (!requested) return;
-    if (failed || !healthy(now) || (!running && now - requestAt >= GonzoDrive::timeoutMs) ||
+    if (!running && feedbackReady(now) &&
+        (fabsf(encoderVel_L)>unexpectedRps || fabsf(encoderVel_R)>unexpectedRps ||
+         fabsf(encoderPos_L-holdL)>unexpectedTurns || fabsf(encoderPos_R-holdR)>unexpectedTurns)) {
+        report(8); stop(); robotSetMode(RobotMode::FAULT);
+        if (g_mission.active) missionAbort(ABORT_CAN_FAULT);
+        return;
+    }
+    if (failed || !healthy(now) || (!running && now - requestAt >= armTimeoutMs) ||
         (running && (!both(AXIS_STATE_CLOSED_LOOP_CONTROL) || now - lastWrite > 250))) {
+        report(6,5);
         stop();
         robotSetMode(RobotMode::FAULT);
         if (g_mission.active) missionAbort(ABORT_CAN_FAULT);
         return;
     }
-    if (!running && both(AXIS_STATE_CLOSED_LOOP_CONTROL)) {
+    if (!running && both(AXIS_STATE_CLOSED_LOOP_CONTROL) &&
+        int32_t(axes[0].stamp-requestAt)>0 && int32_t(axes[1].stamp-requestAt)>0 &&
+        int32_t(enc1_last_ms-requestAt)>0 && int32_t(enc2_last_ms-requestAt)>0 &&
+        stationary(now) &&
+        (!(g_mission.active && currentMission==MISSION_TEST) || testRange.armClear(now))) {
         running = true;
         lastWrite = now - 20;
-        if (g_mission.active) g_mission.stepStartMs = now;
+        report(5);
+        if (g_mission.active) { g_mission.startMs=now; g_mission.stepStartMs=now; sendMissionStart(currentMission); }
     }
+}
+// BOOT startup checks run after the existing unauthorized-state guard.
+// No regular drive output is authorized until both drives prove clean IDLE
+// or provisionally observed closed-loop, and new stationary feedback.
+// No axis is enabled here; deliberate reset/reboot is required on failure.
+static void startupFault(GonzoBoot::Reason why, uint32_t now, uint8_t axis=0xff,
+                         uint8_t state=0xff, uint32_t errors=0) {
+    recordDriveDiag(why, now, axis, state, errors);
+    startup.finish();
+    g_systemFaultBits |= FAULT_BIT_DRIVE_STARTUP;
+    g_selectedMission = MISSION_NONE;
+    stop(); // safety override, even inside the quiet interval
+    if (robotModeIs(RobotMode::ESTOP)) faultBeforeStop = true;
+    else robotSetMode(RobotMode::FAULT);
+    sendMissionFault(ABORT_CAN_FAULT);
+}
+static void serviceStartup(uint32_t now) {
+    startup.tick(now);
+    if (startup.finished) return;
+    if (!robotModeIs(RobotMode::BOOT)) {
+        startup.finish(); // fault/ESTOP never converted back to BOOT
+        return;
+    }
+    if (bootCalibrationError) { startupFault(GonzoBoot::Reason::CalibrationError, now); return; }
+    if (bumperTriggered) { startupFault(GonzoBoot::Reason::Bumper, now); return; }
+    if (imu_fresh && now-imu_last_ms <= IMU_TIMEOUT_MS &&
+        (fabsf(imu_roll_deg) >= TILT_FAULT_DEG || fabsf(imu_pitch_deg) >= TILT_FAULT_DEG)) {
+        tiltFaultLatch = true;
+        g_systemFaultBits |= FAULT_BIT_TILT;
+        startupFault(GonzoBoot::Reason::Tilt, now);
+        return;
+    }
+    if (!startup.elapsed(now)) return;
+    if (!startup.verifying) {
+        // Require BOTH observations received after the minimum quiet interval.
+        // An old calibration/IDLE sample is neither a failure nor readiness.
+        // No motor requests while awaiting these observations.
+        bool ready=true;
+        for (unsigned i=0;i<2;++i) {
+            const auto &a=axes[i];
+            const bool fresh=a.seen && now-a.stamp < GonzoDrive::timeoutMs;
+            const bool post=fresh && startup.postQuiet(a.stamp);
+            if (post && a.errors) {
+                startupFault(GonzoBoot::Reason::DriveError, now, i, a.state, a.errors);
+                return;
+            }
+            if (!post || (a.state != AXIS_STATE_IDLE && a.state != AXIS_STATE_CLOSED_LOOP_CONTROL)) ready=false;
+        }
+        // At the hard deadline, fail even if a heartbeat arrives on that tick.
+        if (startup.readinessExpired(now)) {
+            for (unsigned i=0;i<2;++i) {
+                const auto &a=axes[i];
+                if (!a.seen || now-a.stamp >= GonzoDrive::timeoutMs || !startup.postQuiet(a.stamp)) {
+                    startupFault(GonzoBoot::Reason::MissingHeartbeat, now, i,
+                                 a.seen ? a.state : 0xff, a.seen ? a.errors : 0);
+                    return;
+                }
+                if (a.state != AXIS_STATE_IDLE) {
+                    startupFault(GonzoBoot::Reason::CalibrationTimeout, now, i, a.state, a.errors);
+                    return;
+                }
+            }
+            startupFault(GonzoBoot::Reason::CalibrationTimeout, now);
+            return;
+        }
+        if (!ready) return;
+        startup.startVerify(now);
+        enc1_valid = enc2_valid = false;
+        Serial.println(F("[BOOT] fresh clean drive pair; checking stationary encoders"));
+    }
+    for (unsigned i=0;i<2;++i) {
+        const auto &a=axes[i];
+        if (!a.seen || now-a.stamp >= GonzoDrive::timeoutMs || a.errors ||
+            (a.state != AXIS_STATE_IDLE && a.state != AXIS_STATE_CLOSED_LOOP_CONTROL)) {
+            startupFault(GonzoBoot::Reason::ReadinessLost, now, i,
+                         a.seen ? a.state : 0xff, a.seen ? a.errors : 0);
+            return;
+        }
+    }
+    const bool portOK=enc1_valid && now-enc1_last_ms <= 200 &&
+                       isfinite(encoderPos_L) && isfinite(encoderVel_L) && fabsf(encoderVel_L) <= 0.02f;
+    const bool starboardOK=enc2_valid && now-enc2_last_ms <= 200 &&
+                       isfinite(encoderPos_R) && isfinite(encoderVel_R) && fabsf(encoderVel_R) <= 0.02f;
+    if (feedbackReady(now) && (fabsf(encoderVel_L)>unexpectedRps || fabsf(encoderVel_R)>unexpectedRps)) {
+        report(8);
+        startupFault(GonzoBoot::Reason::ReadinessLost,now); return;
+    }
+    if (startup.expired(now)) {
+        const uint8_t axis=!portOK ? 0 : !starboardOK ? 1 : 0xff;
+        startupFault(GonzoBoot::Reason::EncoderTimeout, now, axis,
+                     axis<2 ? axes[axis].state : 0xff, axis<2 ? axes[axis].errors : 0);
+        return;
+    }
+    if (feedbackReady(now) && portOK && starboardOK) {
+        if (bootAdopted && (fabsf(encoderPos_L-holdL)>unexpectedTurns ||
+                           fabsf(encoderPos_R-holdR)>unexpectedTurns)) {
+            startupFault(GonzoBoot::Reason::ReadinessLost,now); return;
+        }
+        if (!both(AXIS_STATE_IDLE) && !bootAdopted) {
+            if (!tiltReady(now) || bumperTriggered || !(rangeReady(now)||testRange.clear(now))) {
+                startupFault(GonzoBoot::Reason::ReadinessLost,now); return;
+            }
+            if (!establishHold(now,true)) { startupFault(GonzoBoot::Reason::ReadinessLost,now); return; }
+            bootAdopted=true;
+            enc1_valid=enc2_valid=false;
+            startup.startVerify(now);
+            return;
+        }
+        if (bootAdopted && (int32_t(axes[0].stamp-holdStart)<=0 ||
+                            int32_t(axes[1].stamp-holdStart)<=0)) {
+            pollLegacyEncoders(now); return;
+        }
+        startup.finish();
+        g_selectedMission = MISSION_NONE;
+        robotSetMode(RobotMode::STBY);
+        Serial.println(F("[BOOT] both drives ready for STBY (no motion authority)"));
+        return;
+    }
+    pollLegacyEncoders(now);
 }
 } // namespace Stand
 #endif
 
-static bool motionReady(uint32_t now)
+static bool testEncoderReady(uint32_t now) {
+#if MCEN_WAVESHARE_CAN
+    if (g_mission.active && currentMission==MISSION_TEST)
+        return feedbackReady(now) && now-enc1_last_ms<=200 && now-enc2_last_ms<=200;
+#endif
+    return feedbackReady(now);
+}
+static bool motionReadyExceptRange(uint32_t now)
 {
 #if MCEN_WAVESHARE_CAN
-    if (!Stand::healthy(now) || (Stand::requested && Stand::failed)) return false;
+    if (Stand::unexpected.latched || !Stand::healthy(now) ||
+        (Stand::requested && Stand::failed)) return false;
 #endif
     return !robotIsFaulted() && !tiltFaultLatch && !bumperTriggered &&
-           tiltReady(now) && feedbackReady(now) && rangeReady(now);
+           tiltReady(now) && testEncoderReady(now);
 }
+#if MCEN_WAVESHARE_CAN
+static bool testHoldAllowed(uint32_t now) {
+    return g_mission.active && currentMission==MISSION_TEST && g_stepRT.started &&
+        robotModeIs(RobotMode::AUTO) && Stand::requested && Stand::running &&
+        Stand::both(AXIS_STATE_CLOSED_LOOP_CONTROL) && !Stand::stopping &&
+        !g_odrive_stalled && g_activeAuthority==MotionAuthority::MISSION &&
+        !testRangePause.active && testRange.holdAllowed(now) &&
+        now-standTurn.started<GonzoStandTurn::timeoutMs &&
+        !standTurn.speedRecoveryExpired(now);
+}
+#endif
+static bool motionReady(uint32_t now) {
+#if MCEN_WAVESHARE_CAN
+    if (g_mission.active && currentMission==MISSION_TEST)
+        return motionReadyExceptRange(now) && (testRange.clear(now)||testHoldAllowed(now)) && !testRangePause.active;
+#endif
+    return motionReadyExceptRange(now) && rangeReady(now);
+}
+// Freeze the first failed gate before cleanup; publish only after output/stop.
+#if MCEN_WAVESHARE_CAN
+static uint8_t diagGate[8], diagAges[8], diagDrive[8];
+static bool diagPending=false;
+static uint8_t age10(uint32_t now,uint32_t stamp,bool valid) {
+    const uint32_t n=(now-stamp)/10;
+    return valid && n<255 ? uint8_t(n) : 255;
+}
+#endif
+static void captureGate(uint8_t site,MissionAbortReason reason,uint32_t now,
+                        uint8_t checked,uint8_t result) {
+#if MCEN_WAVESHARE_CAN
+    if (diagPending) return;
+    const uint32_t encLimit=(g_mission.active && currentMission==MISSION_TEST)?201:ENC_WD_TIMEOUT_MS;
+    const uint8_t gates=(!testRange.clear(now)?1:0) | (!tiltReady(now)?2:0) |
+        ((!enc1_valid || now-enc1_last_ms>=encLimit || !isfinite(encoderPos_L) || !isfinite(encoderVel_L))?4:0) |
+        ((!enc2_valid || now-enc2_last_ms>=encLimit || !isfinite(encoderPos_R) || !isfinite(encoderVel_R))?8:0) |
+        ((!Stand::healthy(now) || Stand::failed || Stand::unexpected.latched)?16:0) |
+        (bumperTriggered?32:0) | ((robotIsFaulted()||tiltFaultLatch)?64:0) | (testRange.statusPending?128:0);
+    const uint8_t a[]={1,site,uint8_t(reason),gates,uint8_t(g_activeAuthority),uint8_t(checked),testRange.quality,testRange.raw};
+    const uint8_t b[]={1,site,age10(now,testRange.sampleAt,testRange.haveSample),
+        age10(now,testRange.pendingSince,testRange.statusPending),age10(now,imu_last_ms,imu_fresh),
+        age10(now,enc1_last_ms,enc1_valid),age10(now,enc2_last_ms,enc2_valid),testRange.failures};
+    const auto &l=Stand::axes[0]; const auto &r=Stand::axes[1];
+    const uint8_t flags=(l.errors?1:0)|(r.errors?2:0)|(testRange.atomic?4:0)|(testRange.statusPending?8:0);
+    const uint8_t c[]={1,site,age10(now,l.stamp,l.seen),age10(now,r.stamp,r.seen),
+        uint8_t(l.seen?l.state:255),uint8_t(r.seen?r.state:255),flags,result};
+    memcpy(diagGate,a,8); memcpy(diagAges,b,8); memcpy(diagDrive,c,8);
+    diagPending=true;
+#else
+    (void)site; (void)reason; (void)now; (void)checked; (void)result;
+#endif
+}
+static void flushGate() {
+#if MCEN_WAVESHARE_CAN
+    if (!diagPending) return;
+    diagPending=false;
+    muppet_can_send(mcp,CAN_MISSION_DIAGNOSTIC,diagGate,8);
+    muppet_can_send(mcp,CAN_MISSION_DIAGNOSTIC_AGES,diagAges,8);
+    muppet_can_send(mcp,CAN_MISSION_DIAGNOSTIC_DRIVES,diagDrive,8);
+    Serial.printf("[GATE] site=%u reason=%u bits=%02x auth=%u/%u range=%u/%u ages10=%u/%u/%u/%u/%u failures=%u drive=%u/%u result=%u\n",
+        diagGate[1],diagGate[2],diagGate[3],diagGate[4],diagGate[5],diagGate[6],diagGate[7],
+        diagAges[2],diagAges[3],diagAges[4],diagAges[5],diagAges[6],diagAges[7],diagDrive[4],diagDrive[5],diagDrive[7]);
+#endif
+}
+static MissionAbortReason readinessReason(uint32_t now) {
+    if (bumperTriggered) return ABORT_COLLISION;
+#if MCEN_WAVESHARE_CAN
+    if (testRange.near) return ABORT_COLLISION;
+    if (!Stand::healthy(now) || Stand::failed || Stand::unexpected.latched) return ABORT_CAN_FAULT;
+#else
+    if (tof_front_valid && tof_front_mm<=TOF_HARD_STOP_MM) return ABORT_COLLISION;
+#endif
+    if (tiltFaultLatch) return ABORT_IMU_FAULT;
+    if (!testEncoderReady(now)) return ABORT_ENCODER_FEEDBACK_LOSS;
+    if (!tiltReady(now)) return ABORT_SENSOR_LOSS;
+    if (robotIsFaulted()) return ABORT_AUTHORITY_ERROR;
+#if MCEN_WAVESHARE_CAN
+    if (g_mission.active && currentMission==MISSION_TEST)
+        return !testRange.clear(now)?ABORT_SENSOR_LOSS:ABORT_AUTHORITY_ERROR;
+#endif
+    if (!rangeReady(now)) return ABORT_SENSOR_LOSS;
+    return ABORT_AUTHORITY_ERROR;
+}
+#if MCEN_WAVESHARE_CAN
+static bool testArming() {
+    return g_mission.active && currentMission==MISSION_TEST && Stand::requested && !Stand::running;
+}
+static bool testArmingSafe(uint32_t now) {
+    return testArming() && robotModeIs(RobotMode::AUTO) && !Stand::stopping &&
+        !Stand::failed && motionReadyExceptRange(now) && Stand::stationary(now) &&
+        now-Stand::requestAt<Stand::armTimeoutMs &&
+        (testRange.armClear(now) || testRange.armWait(now));
+}
+static void abortTestArming(uint32_t now) {
+    // Preserve the existing stage-2 gate mask for dashboard and blackbox.
+    const uint8_t blocked = (!Stand::healthy(now)?1:0) |
+        (!Stand::stationary(now)?2:0) | (!tiltReady(now)?4:0) |
+        (!(testRange.armClear(now)||testRange.armWait(now))?8:0) |
+        (bumperTriggered?16:0);
+    Stand::report(2,blocked);
+    const auto reason=readinessReason(now);
+    captureGate(1,reason,now,uint8_t(MotionAuthority::NONE),255);
+    missionAbort(reason);
+}
+static bool testPauseSafe(uint32_t now) {
+    return testRangePause.active && !testRangePause.expired(now) &&
+        g_mission.active && currentMission==MISSION_TEST && robotModeIs(RobotMode::AUTO) &&
+        Stand::requested && Stand::running && Stand::both(AXIS_STATE_CLOSED_LOOP_CONTROL) &&
+        !Stand::stopping && motionReadyExceptRange(now) &&
+        now-enc1_last_ms<=200 && now-enc2_last_ms<=200 &&
+        !testRangePause.lostAgain(now,testRange) && !testRange.near && !g_odrive_stalled &&
+        now-standTurn.started<GonzoStandTurn::timeoutMs;
+}
+static bool beginTestRangePause(uint32_t now) {
+    if (testRangePause.active) return true;
+    if (!(g_mission.active && currentMission==MISSION_TEST && Stand::requested && Stand::running &&
+          g_stepRT.started && !testRange.clear(now) && !testHoldAllowed(now) && testRange.mayPause(now) &&
+          motionReadyExceptRange(now) && robotModeIs(RobotMode::AUTO))) return false;
+    testRangePause.start(now,testRange);
+    missionSetIntent(0,0);
+    rangePauseReportPending=true; rangeHoldReported=false;
+    return true;
+}
+static void applyTestPauseZero() {
+    driveSetVelocity(0,0);
+    if (rangePauseReportPending && g_mission.active && testRangePause.active) {
+        rangePauseReportPending=false;
+        Stand::report(12,testRange.failures);
+    }
+}
+static void abortTestPause(uint8_t site,uint32_t now) {
+    const bool settleTimeout=testRangePause.settling && testRangePause.expired(now) &&
+        testRange.clear(now) && !testRangePause.lostAgain(now,testRange);
+    const auto reason=testRange.near?ABORT_COLLISION:
+        !testEncoderReady(now)?ABORT_ENCODER_FEEDBACK_LOSS:
+        !motionReadyExceptRange(now)?readinessReason(now):
+        !robotModeIs(RobotMode::AUTO)?ABORT_AUTHORITY_ERROR:
+        !Stand::requested || !Stand::running || !Stand::both(AXIS_STATE_CLOSED_LOOP_CONTROL) ||
+            Stand::stopping?ABORT_CAN_FAULT:
+        now-standTurn.started>=GonzoStandTurn::timeoutMs?ABORT_TIMEOUT:
+        g_odrive_stalled?ABORT_STALL: settleTimeout?ABORT_TIMEOUT:ABORT_SENSOR_LOSS;
+    captureGate(site,reason,now,uint8_t(MotionAuthority::NONE),255);
+    // Do not mislabel an independent motion/authority/drive fault as range loss.
+    if (reason==ABORT_SENSOR_LOSS) Stand::report(14,testRange.failures);
+    else if (reason==ABORT_TIMEOUT && settleTimeout) Stand::report(20,testRange.failures);
+    missionAbort(reason);
+}
+#endif
 
 static MotionAuthority resolveMotionAuthority(uint32_t now)
 {
@@ -2084,9 +2641,37 @@ static MotionAuthority resolveMotionAuthority(uint32_t now)
 // Recheck the selected source at the final write boundary.
 static void applyMotionAuthority(uint32_t now_ms)
 {
+#if MCEN_WAVESHARE_CAN
+    // Arm-only: never send nonzero while waiting for range confirmation.
+    // Separate from the running-mission pause; all other gates still apply.
+    if (testArming()) {
+        const uint32_t now=millis();
+        if (testArmingSafe(now)) driveSetVelocity(0,0);
+        else abortTestArming(now);
+        return;
+    }
+    const uint32_t rangeNow=millis();
+    // Also intercept range-only loss between missionTick and authority selection.
+    if (beginTestRangePause(rangeNow)) {
+        if (testPauseSafe(rangeNow)) applyTestPauseZero();
+        else abortTestPause(2,rangeNow);
+        return;
+    }
+    if (g_mission.active && currentMission==MISSION_TEST && !motionReady(rangeNow)) {
+        const auto reason=readinessReason(rangeNow);
+        captureGate(8,reason,rangeNow,uint8_t(MotionAuthority::NONE),255);
+        missionAbort(reason);
+        return;
+    }
+#endif
     float vL = 0.0f;
     float vR = 0.0f;
+    uint32_t finalNow=0;
+    MotionAuthority checked=MotionAuthority::NONE;
     const char *src = "NONE";
+#if MCEN_WAVESHARE_CAN
+    bool rangeHold=false;
+#endif
 
     // ----------------------------------------------------------
     // Select intent based on resolved authority
@@ -2115,7 +2700,10 @@ static void applyMotionAuthority(uint32_t now_ms)
         case MotionAuthority::NONE:
         default:
             // Hard stop: no backend ambiguity
-            driveStop();
+#if MCEN_WAVESHARE_CAN
+            if (!(Stand::holding && !robotIsFaulted() && !bumperTriggered && tiltReady(now_ms) && (rangeReady(now_ms)||testRange.clear(now_ms))))
+#endif
+                driveStop();
             odriveLastCommandMs = now_ms;
             goto log_and_exit;
     }
@@ -2123,15 +2711,40 @@ static void applyMotionAuthority(uint32_t now_ms)
     // ----------------------------------------------------------
     // Apply to drive backend
     // ----------------------------------------------------------
-    if (resolveMotionAuthority(millis()) != g_activeAuthority ||
-        !isfinite(vL) || !isfinite(vR)) {
+    finalNow=millis();
+    checked=resolveMotionAuthority(finalNow);
+    if (!isfinite(vL) || !isfinite(vR) || checked != g_activeAuthority) {
+#if MCEN_WAVESHARE_CAN
+        if (isfinite(vL) && isfinite(vR) && beginTestRangePause(finalNow)) {
+            if (testPauseSafe(finalNow)) applyTestPauseZero();
+            else abortTestPause(2,finalNow);
+            return;
+        }
+#endif
+        const auto reason=(!isfinite(vL)||!isfinite(vR))?ABORT_VELOCITY_ERROR:
+            !testEncoderReady(finalNow)?ABORT_ENCODER_FEEDBACK_LOSS:ABORT_AUTHORITY_ERROR;
+        captureGate(3,reason,finalNow,uint8_t(checked),255);
         driveStop();
         robotSetMode(RobotMode::FAULT);
-        if (g_mission.active) missionAbort(ABORT_SENSOR_LOSS);
+        if (g_mission.active) missionAbort(reason);
+        else sendMissionFault(reason);
         return;
     }
+#if MCEN_WAVESHARE_CAN
+    rangeHold=testHoldAllowed(finalNow);
+    if (rangeHold) {
+        vL=GonzoTestRange::heldCommand(g_cmd_vL,vL);
+        vR=GonzoTestRange::heldCommand(g_cmd_vR,vR);
+    }
+#endif
     driveSetVelocity(constrain(vL, -ROBOT.max_speed_rev, ROBOT.max_speed_rev),
                      constrain(vR, -ROBOT.max_speed_rev, ROBOT.max_speed_rev));
+#if MCEN_WAVESHARE_CAN
+    if (g_mission.active && currentMission==MISSION_TEST && rangeHold!=rangeHoldReported) {
+        rangeHoldReported=rangeHold;
+        Stand::report(rangeHold?17:18, testRange.failures);
+    }
+#endif
     odriveLastCommandMs = now_ms;
 
 log_and_exit:
@@ -2222,21 +2835,44 @@ static bool supportedPlan(MissionID id)
 
 static void startMission(MissionID m) {
   if (!supportedPlan(m) || !robotModeIs(RobotMode::STBY)) return;
+#if MCEN_WAVESHARE_CAN
+  const uint32_t now = millis();
+  if (!testRange.clear(now)) {
+    const bool near = testRange.near;
+    Stand::report(1,near?1:2);
+    Serial.printf("[TEST] rejected: front range mm=%u age=%lu valid=%d (need >150 mm or qualified no-return)\n",
+                  tof_front_mm, (unsigned long)(now-tof_front_last_ms), rangeReady(now));
+    const auto reason=near?ABORT_COLLISION:ABORT_SENSOR_LOSS;
+    captureGate(4,reason,now,uint8_t(MotionAuthority::NONE),255);
+    sendMissionFault(reason);
+    return;
+  }
+#endif
+#if MCEN_WAVESHARE_CAN
+  if (!motionReadyExceptRange(millis()) || !testRange.clear(millis())) {
+#else
   if (!motionReady(millis())) {
+#endif
 #if MCEN_WAVESHARE_CAN
     const uint32_t now = millis();
+    Stand::report(2, (!Stand::healthy(now)?1:0)|(!feedbackReady(now)?2:0)|(!tiltReady(now)?4:0)|(!rangeReady(now)?8:0)|(bumperTriggered?16:0));
     Serial.printf("[TEST] rejected: heartbeatOK=%d encoderOK=%d tiltOK=%d rangeOK=%d bumper=%d\n",
                   Stand::healthy(now), feedbackReady(now), tiltReady(now), rangeReady(now), bumperTriggered);
-    sendMissionFault(ABORT_SENSOR_LOSS);
+    const auto reason=readinessReason(now);
+    captureGate(5,reason,now,uint8_t(MotionAuthority::NONE),255);
+    sendMissionFault(reason);
 #endif
     return;
   }
 #if MCEN_WAVESHARE_CAN
   if (!Stand::begin(millis())) {
-      Serial.println(F("[TEST] both axes must be idle, fault-free and stationary. Check CAN TX."));
+      Serial.println(F("[TEST] both axes must be fault-free, fresh and stationary in IDLE or owned zero hold."));
       sendMissionFault(ABORT_CAN_FAULT);
       return;
   }
+#endif
+#if MCEN_WAVESHARE_CAN
+  testRangePause.reset(); rangePauseReportPending=false; rangeHoldReported=false; speedRecoveryStagePending=0;
 #endif
   g_stepRT = {};
   g_mission.startMs = millis();
@@ -2281,7 +2917,9 @@ static void startMission(MissionID m) {
   if (mission_target_heading < 0.0f)  mission_target_heading += 360.0f;
   if (mission_target_heading >= 360.0f) mission_target_heading -= 360.0f;
 
+#if !MCEN_WAVESHARE_CAN
   sendMissionStart(m);
+#endif
   robotSetMode(RobotMode::AUTO);
 
   if (DBG_MISC) {
@@ -2310,7 +2948,7 @@ static inline void driveBegin()
 #if ROBOT_USE_STEPPER
     stepperDrive.begin();
 #else
-    // No automatic closed-loop request on boot. Axis enable requires commissioning.
+    // No automatic closed-loop request on boot. Axis enable requires explicit arm/start.
 #endif
 }
 
@@ -2327,7 +2965,8 @@ static float g_intent_turn = 0.0f;
 
 static inline void recordDriveIntent(float vL, float vR)
 {
-    // ODrive right-axis sign is inverted in odriveOnCanFrame.
+    // Legacy intent convention is port positive, starboard negative for forward.
+    // Gonzo polarity is handled only at the CAN boundaries.
     g_intent_fwd  = 0.5f * (vL - vR);
     g_intent_turn = 0.5f * (vL + vR);
 }
@@ -2370,12 +3009,13 @@ static inline void driveSetVelocity(float vL, float vR)
     stepperDrive.update(cmd);
 #else
 #if MCEN_WAVESHARE_CAN
-    const uint32_t now = millis();
-    Stand::lastWrite = now;
-    if (!Stand::velocities(Stand::running ? vL : 0, Stand::running ? vR : 0)) {
+    if (!Stand::velocities(Stand::running ? vL : 0, Stand::running ? vR : 0, true) ||
+        !Stand::pollLegacyEncoders(millis(), true)) {
         Stand::stop();
         robotSetMode(RobotMode::FAULT);
         if (g_mission.active) missionAbort(ABORT_CAN_FAULT);
+    } else {
+        Stand::lastWrite = millis();
     }
 #else
     // ODrive backend (wheel velocities directly)
@@ -2398,7 +3038,12 @@ static inline void driveStop()
     stepperDrive.update(cmd);
 #else
 #if MCEN_WAVESHARE_CAN
-    if (Stand::requested) Stand::stop();
+    const bool firstFaultStop = robotIsFaulted() && !Stand::stopIssuedForFault;
+    if (firstFaultStop) Stand::stopIssuedForFault=true;
+    if (Stand::requested || Stand::holding || (!Stand::stopping &&
+        (firstFaultStop || (Stand::startup.finished &&
+        ((Stand::axes[0].seen && Stand::axes[0].state != AXIS_STATE_IDLE) ||
+         (Stand::axes[1].seen && Stand::axes[1].state != AXIS_STATE_IDLE)))))) Stand::stop();
 #else
     // Zero velocity request only. This does not disable torque.
     odriveSetVelocity(mcp, 0.0f, 0.0f);
@@ -2416,7 +3061,9 @@ static inline void driveTick()
 #else
 #if MCEN_WAVESHARE_CAN
     Stand::pollVoltage(millis());
-    if (GonzoDrive::pollEncoders) odriveTask(mcp);
+    Stand::pollIdleEncoders(millis());
+    if (GonzoDrive::pollEncoders && Stand::startup.finished && Stand::startup.elapsed(millis()))
+        odriveTask(mcp);
 #else
     odriveTask(mcp);
 #endif
@@ -2586,6 +3233,7 @@ static bool applyCollisionGovernor(const MissionStep &step, uint32_t now,
         ((now - tof_front_last_ms) <= TOF_FRONT_STALE_MS);
 
     if (!tofFresh || !rangeReady(now)) {
+        captureGate(6,ABORT_SENSOR_LOSS,now,uint8_t(MotionAuthority::NONE),255);
         missionAbort(ABORT_SENSOR_LOSS);
         return false;
     }
@@ -2761,12 +3409,18 @@ static ExternalMode g_externalMode = ExternalMode::EXT_NONE;
 static float g_externalSpeed = 0.0f;
 static float g_externalHeadingDeg = 0.0f;
 
+static uint16_t activeFrontSoftZone() {
+#if MCEN_WAVESHARE_CAN
+    if (g_mission.active && currentMission == MISSION_TEST) return TEST_FRONT_CLEARANCE_MM;
+#endif
+    return TOF_SOFT_ZONE_MM;
+}
 static bool sentinelShouldEngage(uint32_t now)
 {
     if (!tof_front_valid) return false;
     if ((now - tof_front_last_ms) > TOF_FRONT_STALE_MS) return false;
 
-    return tof_front_mm <= TOF_SOFT_ZONE_MM;
+    return tof_front_mm <= activeFrontSoftZone();
 }
 
 
@@ -2909,7 +3563,7 @@ SentinelResult sentinel_tick()
         {
             const uint16_t d = tof_front_mm;
 
-            if (d <= TOF_SOFT_ZONE_MM)
+            if (d <= activeFrontSoftZone())
             {
                 const bool hard = (d <= TOF_HARD_STOP_MM);
 
@@ -2945,7 +3599,7 @@ SentinelResult sentinel_tick()
 
                 // Sentinel may reduce an existing request, never originate escape motion.
                 const float scale = hard ? 0.0f :
-                    float(d - TOF_HARD_STOP_MM) / (TOF_SOFT_ZONE_MM - TOF_HARD_STOP_MM);
+                    float(d - TOF_HARD_STOP_MM) / (activeFrontSoftZone() - TOF_HARD_STOP_MM);
                 intent_vL = g_intent_mission.vL * scale;
                 intent_vR = g_intent_mission.vR * scale;
             }
@@ -3007,12 +3661,80 @@ SentinelResult sentinel_tick()
 static void missionTick()
 {
     if (!g_mission.active) return;
-    if (!robotModeIs(RobotMode::AUTO) || !motionReady(millis())) {
-        missionAbort(bumperTriggered || (tof_front_valid && tof_front_mm <= TOF_HARD_STOP_MM)
-                     ? ABORT_COLLISION : tiltFaultLatch ? ABORT_IMU_FAULT : ABORT_SENSOR_LOSS);
+#if MCEN_WAVESHARE_CAN
+    if (currentMission==MISSION_TEST && testRange.near) { Stand::report(1,1); missionAbort(ABORT_COLLISION); return; }
+    if (testArming()) {
+        const uint32_t t=millis();
+        missionSetIntent(0,0);
+        if (!testArmingSafe(t)) abortTestArming(t);
+        return;
+    }
+    if (currentMission==MISSION_TEST && Stand::running && g_stepRT.started) {
+        const uint32_t t=millis();
+        // A simultaneous range pause cannot extend the speed-recovery deadline.
+        if (standTurn.speedRecoveryExpired(t)) {
+            captureGate(10,ABORT_OVERSHOOT,t,uint8_t(MotionAuthority::NONE),
+                        uint8_t(GonzoStandTurn::OverspeedTimeout));
+            robotSetMode(RobotMode::FAULT);
+            missionAbort(ABORT_OVERSHOOT);
+            return;
+        }
+        beginTestRangePause(t);
+        if (testRangePause.active) {
+            missionSetIntent(0,0);
+            if (!testPauseSafe(t)) {
+                abortTestPause(7,t);
+                return;
+            }
+            // Continue positional, velocity, encoder and deadline supervision
+            // while held at zero. Never let a range pause extend overspeed grace.
+            float ignoredL=0, ignoredR=0;
+            const bool wasSpeedRecovery=standTurn.speedRecoveryActive;
+            const auto result=standTurn.tick(t,encoderPos_L,encoderPos_R,encoderVel_L,encoderVel_R,
+                enc1_last_ms,enc2_last_ms,ignoredL,ignoredR,true);
+            if (result!=GonzoStandTurn::Running) {
+                const auto reason=result==GonzoStandTurn::Timeout?ABORT_TIMEOUT:
+                    (result==GonzoStandTurn::Overshoot || result==GonzoStandTurn::OverspeedTimeout)?ABORT_OVERSHOOT:
+                    result==GonzoStandTurn::Rollback?ABORT_ODOMETRY_ERROR:ABORT_ENCODER_FEEDBACK_LOSS;
+                captureGate(10,reason,t,uint8_t(MotionAuthority::NONE),uint8_t(result));
+                robotSetMode(RobotMode::FAULT); missionAbort(reason); return;
+            }
+            if (wasSpeedRecovery!=standTurn.speedRecoveryActive) {
+                speedRecoveryStagePending=standTurn.speedRecoveryActive?15:16;
+                speedRecoveryDetail=standTurn.speedRecoveryMask;
+            }
+            if (!testRangePause.settling && testRange.clear(t)) {
+                testRangePause.recovered(t,testRange,enc1_last_ms,enc2_last_ms);
+                Stand::report(19);
+            }
+            if (!testRangePause.freshPair(enc1_last_ms,enc2_last_ms) ||
+                !Stand::stationary(t) || standTurn.speedRecoveryActive) return;
+            // Same mission, original time and distance; fresh paired stationary feedback.
+            testRangePause.reset(); rangePauseReportPending=false;
+            standTurn.resumeRamp(t);
+            Stand::report(13);
+        }
+    }
+#endif
+    const uint32_t readyNow=millis();
+    if (!robotModeIs(RobotMode::AUTO) || !motionReady(readyNow)) {
+#if MCEN_WAVESHARE_CAN
+        if (beginTestRangePause(readyNow)) {
+            if (!testPauseSafe(readyNow)) abortTestPause(7,readyNow);
+            return;
+        }
+#endif
+        const auto reason=readinessReason(readyNow);
+        captureGate(8,reason,readyNow,uint8_t(MotionAuthority::NONE),255);
+        missionAbort(reason);
         return;
     }
     missionSetIntent(0, 0);
+#if MCEN_WAVESHARE_CAN
+    if (testRange.near) {
+        Stand::report(1,1); missionAbort(ABORT_COLLISION); return;
+    }
+#endif
 
     // ---------------------------------------------------------
 #if MCEN_WAVESHARE_CAN
@@ -3071,6 +3793,7 @@ static void missionTick()
     const bool travel = step.action == MissionAction::ACT_DRIVE_DIST ||
                         step.action == MissionAction::ACT_WALL_FOLLOW;
     if ((turn || travel) && (!headingAt || now - headingAt > IMU_TIMEOUT_MS)) {
+        captureGate(9,ABORT_SENSOR_LOSS,now,uint8_t(MotionAuthority::NONE),255);
         missionAbort(ABORT_SENSOR_LOSS);
         return;
     }
@@ -3115,13 +3838,60 @@ static void missionTick()
         // ---------------------------------------------------------
         case MissionAction::ACT_DRIVE_FWD_TIME:
         {
-            float vCmd = step.param;
 #if MCEN_WAVESHARE_CAN
-            const uint32_t down = GONZO_RAMP_MS + GONZO_HOLD_MS;
-            if (elapsed < GONZO_RAMP_MS) vCmd *= float(elapsed) / GONZO_RAMP_MS;
-            else if (elapsed >= down)
-                vCmd *= max(0.0f, 1.0f - float(elapsed - down) / GONZO_RAMP_MS);
-#endif
+            static bool odometerWarned=false;
+            static uint32_t lastOdomWarning=0;
+            if (firstTick) {standTurn.begin(now, encoderPos_L, encoderPos_R); odometerWarned=false;}
+            float left = 0, right = 0;
+            if (testRange.near) {
+                missionAbort(ABORT_COLLISION);
+                return;
+            }
+            const bool wasSpeedRecovery=standTurn.speedRecoveryActive;
+            const bool rangeHeld=testHoldAllowed(now);
+            if (rangeHeld) standTurn.holding=false;
+            const auto result = standTurn.tick(now, encoderPos_L, encoderPos_R,
+                encoderVel_L, encoderVel_R, enc1_last_ms, enc2_last_ms, left, right);
+            if (rangeHeld) standTurn.holding=false;
+            if (result==GonzoStandTurn::Running && wasSpeedRecovery!=standTurn.speedRecoveryActive) {
+                speedRecoveryStagePending=standTurn.speedRecoveryActive?15:16;
+                speedRecoveryDetail=standTurn.speedRecoveryMask;
+            }
+            if (result==GonzoStandTurn::Running && standTurn.odometerWarning) {
+                if (!odometerWarned || now-lastOdomWarning>=1000) {
+                    const uint8_t warn=uint8_t(MissionWarning::ODOMETER_WARNING);
+                    muppet_can_send(mcp,CAN_MISSION_WARNING,&warn,1);
+                    lastOdomWarning=now;
+                }
+                odometerWarned=true;
+            } else odometerWarned=false;
+            if (result == GonzoStandTurn::Complete) {
+                Serial.printf("[TEST] settled: port %.3f starboard %.3f turns\n",
+                    encoderPos_L-standTurn.startL, encoderPos_R-standTurn.startR);
+                mission_allows_sentinel = false;
+                if (!Stand::establishHold(now,false)) {
+                    Stand::stop();
+                    robotSetMode(RobotMode::FAULT);
+                    missionAbort(ABORT_CAN_FAULT);
+                } else {
+                    Stand::report(7);
+                    missionAbort(ABORT_END_OF_MISSION);
+                }
+                return;
+            }
+            if (result != GonzoStandTurn::Running) {
+                Serial.printf("[TEST] abort result=%d\n", int(result));
+                const auto reason=result==GonzoStandTurn::Timeout?ABORT_TIMEOUT:
+                    (result==GonzoStandTurn::Overshoot || result==GonzoStandTurn::OverspeedTimeout)?ABORT_OVERSHOOT:
+                    result==GonzoStandTurn::Rollback?ABORT_ODOMETRY_ERROR:ABORT_ENCODER_FEEDBACK_LOSS;
+                captureGate(10,reason,now,uint8_t(MotionAuthority::NONE),uint8_t(result));
+                robotSetMode(RobotMode::FAULT);
+                missionAbort(reason);
+                return;
+            }
+            missionSetIntent(left, -right);
+#else
+            float vCmd = step.param;
             float vL = vCmd;
             float vR = -vCmd;
 
@@ -3134,6 +3904,7 @@ static void missionTick()
                 missionSetIntent(0.0f, 0.0f);
                 completeMissionStep(now, StepEndReason::COMPLETED);
             }
+#endif
             break;
         }
 
@@ -3348,6 +4119,7 @@ static void missionTick()
             const bool  wall_ok = followRight ? ir_right_valid : ir_left_valid;
             const uint32_t sample = followRight ? ir_right_last_ms : ir_left_last_ms;
             if (!wall_ok || now - sample > IR_TIMEOUT_MS || wall_mm <= 0 || wall_mm >= 65535) {
+                captureGate(11,ABORT_SENSOR_LOSS,now,uint8_t(MotionAuthority::NONE),255);
                 missionAbort(ABORT_SENSOR_LOSS);
                 return;
             }
@@ -3578,7 +4350,12 @@ static void sendMissionFault(MissionAbortReason reason) {
 // Mission abort + logging
 static void missionAbort(MissionAbortReason reason)
 {
+#if MCEN_WAVESHARE_CAN
+    testRangePause.reset(); rangePauseReportPending=false; rangeHoldReported=false; speedRecoveryStagePending=0;
+    if (reason != ABORT_END_OF_MISSION || !Stand::holding) driveStop();
+#else
     driveStop();
+#endif
     missionSetIntent(0, 0);
     sentinelActive = mission_allows_sentinel = false;
     g_wall_follow_active = false;
@@ -4206,9 +4983,13 @@ static void updateSafety()
     // ----------------------------------------------------------
     // BOOT / STANDBY SAFETY SUPPRESSION (Node-1 real primitives)
     // ----------------------------------------------------------
-    if (robotModeIs(RobotMode::STBY) || robotModeIs(RobotMode::RC_SELECTED) || robotIsFaulted())
+    if (robotModeIs(RobotMode::STBY) || robotModeIs(RobotMode::RC_SELECTED) || robotIsFaulted()
+#if MCEN_WAVESHARE_CAN
+        || robotModeIs(RobotMode::BOOT) // dedicated startup hazard checks in Stand::serviceStartup
+#endif
+        )
     {
-        // Do not assert safety while idle or already faulted
+        // Do not assert motion feedback gates while idle or already faulted
         if (!tiltFaultLatch)
             safetyState = SAFE_NORMAL;
 
@@ -4219,21 +5000,24 @@ static void updateSafety()
     // IMU freshness gate
     // ----------------------------------------------------------
     if (!imu_fresh || unow - imu_last_ms > IMU_TIMEOUT_MS) {
+        captureGate(12,ABORT_SENSOR_LOSS,unow,uint8_t(MotionAuthority::NONE),255);
         driveStop();
         robotSetMode(RobotMode::FAULT);
         if (g_mission.active) missionAbort(ABORT_SENSOR_LOSS);
         return;
     }
 #if ROBOT_USE_ODRIVE
-    if (!feedbackReady(unow)) {
+    if (!testEncoderReady(unow)) {
+        captureGate(13,ABORT_ENCODER_FEEDBACK_LOSS,unow,uint8_t(MotionAuthority::NONE),255);
         driveStop();
         robotSetMode(RobotMode::FAULT);
-        uint8_t mask = (!enc1_valid || unow - enc1_last_ms >= ENC_WD_TIMEOUT_MS ||
+        const uint32_t limit=(g_mission.active && currentMission==MISSION_TEST)?201:ENC_WD_TIMEOUT_MS;
+        uint8_t mask = (!enc1_valid || unow - enc1_last_ms >= limit ||
                         !isfinite(encoderPos_L) || !isfinite(encoderVel_L)) ? 1 : 0;
-        if (!enc2_valid || unow - enc2_last_ms >= ENC_WD_TIMEOUT_MS ||
+        if (!enc2_valid || unow - enc2_last_ms >= limit ||
             !isfinite(encoderPos_R) || !isfinite(encoderVel_R)) mask |= 2;
         muppet_can_send(mcp, CAN_ENCODER_FAULT, &mask, 1);
-        if (g_mission.active) missionAbort(ABORT_CAN_FAULT);
+        if (g_mission.active) missionAbort(ABORT_ENCODER_FEEDBACK_LOSS);
         return;
     }
 #endif
@@ -4731,6 +5515,14 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
 {
     const uint32_t now = millis();
     if (id == CAN_ESTOP_COMMAND) {
+#if MCEN_WAVESHARE_CAN
+        if (robotModeIs(RobotMode::BOOT)) {
+            Stand::recordDriveDiag(GonzoBoot::Reason::Estop, now);
+            g_systemFaultBits |= FAULT_BIT_DRIVE_STARTUP;
+            Stand::startup.finish();
+            faultBeforeStop = true;
+        }
+#endif
         faultBeforeStop |= robotModeIs(RobotMode::FAULT);
         robotSetMode(RobotMode::ESTOP);
 #if MCEN_WAVESHARE_CAN
@@ -4743,6 +5535,10 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
         return;
     }
     if (id == CAN_ESTOP_CLEAR) {
+#if MCEN_WAVESHARE_CAN
+        if (!Stand::startup.elapsed(now) || Stand::stopping || !Stand::healthy(now) ||
+            !Stand::both(AXIS_STATE_IDLE)) return; // do not clear before confirmed stop
+#endif
         if ((len == 0 || (len == 1 && data[0] == 1)) && robotModeIs(RobotMode::ESTOP)
             && !bumperTriggered && tiltReady(now)) {
             robotSetMode((tiltFaultLatch || faultBeforeStop) ? RobotMode::FAULT : RobotMode::STBY);
@@ -4759,7 +5555,7 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
 #if MCEN_WAVESHARE_CAN
     Stand::heartbeat(id, data, len);
 #endif
-    odriveOnCanFrame(id, data, len);
+    odriveOnCanFrame(id, data, len, MCEN_WAVESHARE_CAN != 0);
     updateVbat();
 
     // ----------------------------------------------------------
@@ -4775,11 +5571,62 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // ----------------------------------------------------------
     if (id == CAN_SYSTEM_RESET && len == 1 && data[0] == 0x01)
     {
+#if MCEN_WAVESHARE_CAN
+        if (!Stand::startup.elapsed(now)) return;
+#endif
         if (robotModeIs(RobotMode::FAULT) && !bumperTriggered && tiltReady(now) &&
             fabsf(imu_roll_deg) < TILT_WARN_DEG && fabsf(imu_pitch_deg) < TILT_WARN_DEG &&
-            feedbackReady(now) && rangeReady(now)) {
-            clearTiltFault();
-            robotSetMode(RobotMode::STBY);
+            rangeReady(now)) {
+#if MCEN_WAVESHARE_CAN
+            if (Stand::unexpected.latched) {
+                const bool idle = Stand::healthy(now) && Stand::both(AXIS_STATE_IDLE) &&
+                                  !Stand::requested && !Stand::holding && !Stand::stopping;
+                // Encoder polls are intentionally off in FAULT. Reset solely
+                // to STBY once both drives confirm clean IDLE. A future start
+                // still requires fresh encoder feedback and a new selection.
+                if (!idle || !Stand::unexpected.clear(idle)) return;
+                g_systemFaultBits &= ~(FAULT_BIT_UNAUTHORIZED_DRIVE | FAULT_BIT_DRIVE_SAFETY | GonzoPoll::txMask);
+                Stand::driveDiag = {};
+                Stand::bootCalibrationError = false;
+                enc1_valid = enc2_valid = false;
+                g_selectedMission = MISSION_NONE;
+                clearTiltFault();
+                robotSetMode(RobotMode::STBY);
+                return;
+            }
+            if ((g_systemFaultBits & FAULT_BIT_DRIVE_STARTUP) &&
+                !(g_systemFaultBits & ~(FAULT_BIT_DRIVE_STARTUP | FAULT_BIT_TILT))) {
+                if (!Stand::healthy(now) || !Stand::both(AXIS_STATE_IDLE) ||
+                    Stand::requested || Stand::holding || Stand::stopping) return;
+                // During FAULT no encoder polling. Explicit reset only to
+                // disarmed STBY, where fresh encoder gates apply before arming.
+                g_systemFaultBits &= ~FAULT_BIT_DRIVE_STARTUP;
+                Stand::startup.finish();
+                Stand::driveDiag = {};
+                Stand::bootCalibrationError = false;
+                enc1_valid = enc2_valid = false;
+                g_selectedMission = MISSION_NONE;
+                clearTiltFault();
+                robotSetMode(RobotMode::STBY);
+                return;
+            }
+#endif
+#if MCEN_WAVESHARE_CAN
+            if (Stand::healthy(now) && Stand::both(AXIS_STATE_IDLE) &&
+                !Stand::requested && !Stand::holding && !Stand::stopping) {
+                enc1_valid=enc2_valid=false;
+#else
+            if (feedbackReady(now)) {
+#endif
+#if MCEN_WAVESHARE_CAN
+                // Preserve the existing reset gate; do not clear on successful TX.
+                g_systemFaultBits &= ~(GonzoPoll::txMask | FAULT_BIT_DRIVE_STARTUP | FAULT_BIT_UNAUTHORIZED_DRIVE | FAULT_BIT_DRIVE_SAFETY);
+                Stand::driveDiag = {};
+                Stand::bootCalibrationError = false;
+#endif
+                clearTiltFault();
+                robotSetMode(RobotMode::STBY);
+            }
         }
         return;
     }
@@ -4833,10 +5680,25 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // ----------------------------------------------------------
     // Front ToF (Node2)
     // ----------------------------------------------------------
+#if MCEN_WAVESHARE_CAN
+    if (id == CAN_TOF_FRONT_SAMPLE && len == 8) {
+        testRange.sample(now,data[0],uint16_t(data[1])|(uint16_t(data[2])<<8),data[3],data[4],
+            uint16_t(data[5])|(uint16_t(data[6])<<8),data[7],
+            !g_mission.active && !robotModeIs(RobotMode::RC));
+        return;
+    }
+    if (id == CAN_TOF_FRONT_STATUS && len == 3) {
+        testRange.status(now,data[0],data[1],data[2]);
+        return;
+    }
+#endif
     if (id == CAN_TOF_FRONT && len == 2) {
         tof_front_mm      = data[0] | (data[1] << 8);
         tof_front_last_ms = now;
         tof_front_valid   = true;
+#if MCEN_WAVESHARE_CAN
+        testRange.distance(now,tof_front_mm);
+#endif
         return;
     }
 
@@ -4885,6 +5747,11 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
     // ----------------------------------------------------------
     // RC presence / authority
     // ----------------------------------------------------------
+    // Discard pre-BOOT-completion authority packets; never queue a selection.
+#if MCEN_WAVESHARE_CAN
+    if (robotModeIs(RobotMode::BOOT) && (id == CAN_RC_PACKET || id == CAN_RC_DIAG ||
+        id == CAN_MISSION_SELECT || id == CAN_MISSION_START || id == CAN_ABORT_MISSION)) return;
+#endif
     // A late packet must not silently renew an already expired RC session.
     if ((id == CAN_RC_PACKET || id == CAN_RC_DIAG) && rcModeSelected()
         && !rcInputsFresh(now)) { disarmRC(); return; }
@@ -4943,6 +5810,9 @@ static void onCanFrame(uint16_t id, const uint8_t *data, uint8_t len)
         g_selectedMission = MISSION_NONE;
         if (len != 1 || data[0] == MISSION_NONE || !robotModeIs(RobotMode::STBY) || data[0] >= MISSION_COUNT ||
             !supportedPlan(static_cast<MissionID>(data[0]))) return;
+#if MCEN_WAVESHARE_CAN
+        if (Stand::stopping || Stand::unexpected.latched) return;
+#endif
         g_selectedMission = static_cast<MissionID>(data[0]);
         selectedAt = now;
         muppet_can_send(mcp, CAN_MISSION_ACK, data, 1);
@@ -4991,7 +5861,7 @@ static void can_rx_pump() {
     }
     onCanFrame(id, buf, len);
     ledFlashRx();
-    if (id == CAN_ESTOP_COMMAND || id == CAN_IMU_TILT || id == CAN_TOF_FRONT ||
+    if (id == CAN_ESTOP_COMMAND || id == CAN_IMU_TILT || id == CAN_TOF_FRONT || id == CAN_TOF_FRONT_SAMPLE ||
         id == CAN_RC_DIAG || id == CAN_RC_PACKET || id == CAN_MISSION_START || id == CAN_ESTOP_CLEAR) break;
   }
 }
@@ -5078,6 +5948,14 @@ static void txHeartbeat() {
                        imuAvailable ? int16_t(lroundf(imu_roll_deg * 10)) : 0,
                        imuAvailable ? int16_t(lroundf(imu_pitch_deg * 10)) : 0);
     muppet_can_send(mcp, CAN_SYSTEM_FAULTS, status, sizeof(status));
+#if MCEN_WAVESHARE_CAN
+    if (Stand::driveDiag.reason != GonzoBoot::Reason::None &&
+        (g_systemFaultBits & (FAULT_BIT_UNAUTHORIZED_DRIVE | FAULT_BIT_DRIVE_STARTUP | FAULT_BIT_DRIVE_SAFETY))) {
+        uint8_t diag[8];
+        Stand::driveDiag.pack(diag);
+        muppet_can_send(mcp, GonzoBoot::diagCanId, diag, sizeof(diag));
+    }
+#endif
   ledFlashTx();
 }
 
@@ -5168,7 +6046,7 @@ void setup() {
   Serial.printf("[CANSimple] %s, %s identifiers\n",
                 GONZO_ODRIVE_LEGACY_056 ? "0.5.6" : (GonzoDrive::pollEncoders ? "S1" : "MKS legacy"),
                 GONZO_ODRIVE_EXTENDED ? "29-bit" : "11-bit");
-  Serial.println(F("[GONZO] Stand profile. RC selection disarmed; TEST or armed RC. 60 RPM maximum."));
+  Serial.println(F("[GONZO] Stand profile. RC selection disarmed; TEST 6 RPM, one turn. RC maximum unchanged."));
   const bool canOK = pinsOK && mcp.begin(MUPPET_CAN_BAUD);
 #else
   const bool canOK = muppet_can_begin(mcp);
@@ -5190,7 +6068,13 @@ void setup() {
 
 
 #endif
+#if MCEN_WAVESHARE_CAN
+  Stand::startup.begin(millis());
+  robotSetMode(RobotMode::BOOT);
+  Serial.println(F("[BOOT] 15 s passive drivetrain startup window"));
+#else
   robotSetMode(RobotMode::STBY);
+#endif
   pose_x_m = 0.0f;
   pose_y_m = 0.0f;
   pose_theta_deg = imu_heading_deg;
@@ -5235,6 +6119,7 @@ void loop()
     updateSafety();
 #if MCEN_WAVESHARE_CAN
     Stand::service(millis());
+    Stand::serviceStartup(millis());
 #endif
     TASK_END(TASK_SAFETY);
 
@@ -5289,6 +6174,17 @@ void loop()
     TASK_BEGIN(TASK_DRIVE);
     driveTick();
     TASK_END(TASK_DRIVE);
+    flushGate();
+#if MCEN_WAVESHARE_CAN
+    // The stage notification is observational: transmit only after the
+    // commanded zero has passed the final output gate.
+    if (speedRecoveryStagePending) {
+        const uint8_t stage=speedRecoveryStagePending;
+        speedRecoveryStagePending=0;
+        if (g_mission.active && currentMission==MISSION_TEST)
+            Stand::report(stage,speedRecoveryDetail);
+    }
+#endif
 
     // 8) Stepper odometry
 #if ROBOT_USE_STEPPER

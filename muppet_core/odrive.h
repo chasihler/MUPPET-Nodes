@@ -109,7 +109,8 @@ void odriveInit(Adafruit_MCP2515 &can);
 void odriveTask(Adafruit_MCP2515 &can);
 void odriveSetVelocity(Adafruit_MCP2515 &can, float left, float right);
 void odriveStop(Adafruit_MCP2515 &can);
-void odriveOnCanFrame(uint16_t id, const uint8_t *data, uint8_t len);
+// Caller explicitly selects Gonzo polarity; other callers keep legacy mapping.
+void odriveOnCanFrame(uint16_t id, const uint8_t *data, uint8_t len, bool gonzoPolarity = false);
 void odriveDebugPrintStatus();
 
 void odriveDebugPrintEncoderTiming();

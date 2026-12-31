@@ -37,7 +37,18 @@ static constexpr uint16_t CAN_MISSION_FAULT     = 0x204;
 //CAN_MISSION_FAULT     = 0x204
 static constexpr uint16_t CAN_MISSION_MAX_SPEED = 0x205;
 static constexpr uint16_t CAN_MISSION_OVERRIDE  = 0x206;
-static constexpr uint16_t CAN_MISSION_WARNING   = 0x207;
+static constexpr uint16_t CAN_MISSION_WARNING   = 0x207; // one-byte bitmask: bit 3 = ODOMETER_WARNING
+// Event-only first-failure diagnostic, additive to existing mission codes.
+// v1: [1, site, abort reason, gatebits, selected authority, rechecked authority, range quality, raw]
+// gatebits: 1=range, 2=IMU, 4=port encoder, 8=starboard encoder, 16=axis HB/error,
+// 32=bumper, 64=fault/tilt latch, 128=range pending
+static constexpr uint16_t CAN_MISSION_DIAGNOSTIC = 0x209;
+// v1: [1, site, range sample age, pending status age, IMU age, port enc age,
+// starboard enc age, range failures]. Ages are 10 ms units, 255 unknown/saturated.
+static constexpr uint16_t CAN_MISSION_DIAGNOSTIC_AGES = 0x20A;
+// v1: [1, site, port HB age, starboard HB age, port state, starboard state,
+// flags (1 port error, 2 starboard error, 4 atomic, 8 pending), stand-turn result or 255]
+static constexpr uint16_t CAN_MISSION_DIAGNOSTIC_DRIVES = 0x20B;
 // -------------------------------------------------------------
 // Mission Selection (UI → Node1)
 // -------------------------------------------------------------
@@ -85,6 +96,12 @@ static constexpr uint16_t CAN_TOF_FRONT         = 0x414;
 static constexpr uint16_t CAN_TOF_LEFT          = 0x415;
 static constexpr uint16_t CAN_TOF_RIGHT         = 0x416;
 static constexpr uint16_t CAN_TOF_DOWN          = 0x417;
+static constexpr uint16_t CAN_TOF_FRONT_STATUS  = 0x418; // legacy split status: version, quality, raw VL53 status
+// Atomic front sample v1: [1, distance LE16, quality, raw status, sequence LE16, reserved=0].
+// Distance=FFFF unless measured; quality: 0 measured, 1 weak/no return, 2 other invalid, 3 fault.
+// Sequence increments on each newly published result; wraps at 65536 and resets on Node 2 reboot.
+// Node 2 continues publishing 414/418 unchanged for existing consumers.
+static constexpr uint16_t CAN_TOF_FRONT_SAMPLE  = 0x419;
 
 static constexpr uint16_t CAN_GPS_LLA           = 0x4A7;   // lat/lon/alt
 static constexpr uint16_t CAN_GPS_STATUS        = 0x4A8;   // fix, sats, hdop

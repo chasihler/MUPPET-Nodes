@@ -298,7 +298,8 @@ constexpr uint16_t GONZO_RAMP_MS = 5000;
 constexpr uint16_t GONZO_HOLD_MS = 1000;
 constexpr uint16_t GONZO_SETTLE_MS = 1000;
 constexpr uint16_t GONZO_TEST_MS = 2 * GONZO_RAMP_MS + GONZO_HOLD_MS + GONZO_SETTLE_MS;
-constexpr float GONZO_STAND_RPS = 60.0f / 60.0f;
+constexpr float GONZO_LONG_RANGE_MAX_RPS = 1.0f; // owner limit: 60 RPM, future SBC4/5
+constexpr float GONZO_STAND_RPS = GONZO_LONG_RANGE_MAX_RPS; // existing profile-wide cap, TEST is lower
 constexpr RobotConfig ROBOT_GONZO_CFG = {
     RobotId::ROBOT_GONZO, "Gonzo",
     GONZO_GEOMETRY.track_mm / 1000.0f, GONZO_GEOMETRY.mmPerMotorTurn(),

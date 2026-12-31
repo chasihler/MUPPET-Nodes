@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <string.h>
 #include "rplidar_c1.h"
 #include "lidar_scan_5deg.h"
 #include <Adafruit_MCP2515.h>
@@ -29,6 +30,40 @@ LidarScanAggregator5deg agg;
 
 static uint32_t lastHbMs = 0;
 static uint8_t  hbScanId = 0;
+
+// USB maintenance: one scan reply per SCAN? command.
+static bool scanRequested = false;
+static uint32_t scanRequestedMs = 0;
+static constexpr uint32_t SCAN_REQUEST_TIMEOUT_MS = 2000;
+static char usbCommand[16] = {};
+static uint8_t usbCommandLen = 0;
+static bool usbCommandOverflow = false;
+
+static void serviceUsbCommands()
+{
+    // Limit input work each loop; never wait for serial input.
+    for (uint8_t n=0; n<32 && Serial.available(); ++n) {
+        const char c = (char)Serial.read();
+        if (c == '\r') continue;
+        if (c == '\n') {
+            if (!usbCommandOverflow) {
+                usbCommand[usbCommandLen] = '\0';
+                if (strcmp(usbCommand, "SCAN?") == 0) {
+                    if (!lidar_enabled) Serial.println("[SCAN_ERROR] LiDAR not enabled");
+                    else if (!scanRequested) {
+                        scanRequested = true;
+                        scanRequestedMs = millis();
+                    }
+                }
+            }
+            usbCommandLen = 0;
+            usbCommandOverflow = false;
+        } else if (!usbCommandOverflow) {
+            if (usbCommandLen < sizeof(usbCommand)-1) usbCommand[usbCommandLen++] = c;
+            else usbCommandOverflow = true;
+        }
+    }
+}
 
 Adafruit_MCP2515 CANbus(PIN_CAN_CS);
 
@@ -117,7 +152,7 @@ void setup()
     Serial.println();
     //Serial.println("=== Node-4 RPLIDAR C1 ===");
 
-    Serial.println(F("[Node2] Booting Node4 v0.1a"));
+    Serial.println(F("[Node4] Booting Node4 v1.1 USB scan request"));
 
   // CAN
   if (!muppet_can_begin(CANbus)) {
@@ -142,6 +177,7 @@ void setup()
 // -----------------------------------------------------------------------------
 void loop()
 {
+    serviceUsbCommands();
     uint16_t id = 0;
     uint8_t buf[8];
     const uint8_t len = muppet_can_receive(CANbus, id, buf, 8);
@@ -159,10 +195,10 @@ void loop()
     }
 
     // -------------------- Debug: 5° scan dump --------------------
-    if (DBG_SCAN) {
+    if (DBG_SCAN || scanRequested) {
         LidarScan5deg scan;
         if (agg.getScan(scan)) {
-            Serial.print("[SCAN] ");
+            Serial.print(scanRequested ? "[SCAN_REPLY] " : "[SCAN] ");
             Serial.print(scan.scan_id);
             Serial.print(": ");
             for (int i = 0; i < 72; i++) {
@@ -170,7 +206,12 @@ void loop()
                 Serial.print(' ');
             }
             Serial.println();
+            scanRequested = false;
         }
+    }
+    if (scanRequested && millis() - scanRequestedMs >= SCAN_REQUEST_TIMEOUT_MS) {
+        scanRequested = false;
+        Serial.println("[SCAN_ERROR] No completed scan available");
     }
 
     // -------------------- 1 Hz Heartbeat + Near-field --------------------
@@ -180,7 +221,7 @@ void loop()
 
         uint8_t payload[8] = {0};
 
-        LidarNearField nf;
+        LidarNearField nf{};
         bool haveNear = agg.getNearField(nf);
 
         if (haveNear) {
@@ -197,7 +238,7 @@ void loop()
         payload[7]  = 0x00;
 
         // Debug: near-field bitmap
-        if (DBG_NF) {
+        if (DBG_NF && haveNear) {
             Serial.print("[NEAR] ");
             for (int i = 0; i < 5; i++) {
                 Serial.print("0x");
